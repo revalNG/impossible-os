@@ -1,0 +1,433 @@
+/* ============================================================================
+ * ixfs-core.c -- Shared IXFS parser for host tools
+ *
+ * It reads and never writes: a change to a volume belongs in its journal, which
+ * only the kernel keeps.
+ *
+ * Ported from kernel: ixfs_core.c, ixfs_inode.c, ixfs_extent.c, ixfs_ops.c
+ * No kernel dependencies -- uses <stdint.h>, <stdio.h>, <stdlib.h>, <string.h>.
+ * ============================================================================ */
+
+#define _POSIX_C_SOURCE 200809L
+#include "ixfs-core.h"
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* --- Disk I/O --- */
+
+/* A block outside the partition is another's, or nothing. */
+static int in_partition(const ixfs_disk_ctx_t *disk, uint32_t block)
+{
+    return block < disk->part_size / IXFS_BLOCK_SIZE;
+}
+
+int ixfs_disk_read_block(ixfs_disk_ctx_t *disk, uint32_t block, void *buf)
+{
+    uint64_t byte_offset = disk->part_offset + (uint64_t)block * IXFS_BLOCK_SIZE;
+
+    if (!in_partition(disk, block))
+        return -1;
+    if (fseeko(disk->fp, (off_t)byte_offset, SEEK_SET) != 0)
+        return -1;
+
+    if (fread(buf, IXFS_BLOCK_SIZE, 1, disk->fp) != 1)
+        return -1;
+
+    return 0;
+}
+
+/* --- Volume operations --- */
+
+/* CRC32C (Castagnoli), as the kernel's ixfs_crc32c. */
+static uint32_t crc32c(const void *data, uint32_t len)
+{
+    const uint8_t *p = data;
+    uint32_t crc = 0xFFFFFFFFu;
+
+    while (len--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+/* Version 3: whether a block read from its place is the one last written there.
+ * Every block a file, a folder or an inode may be in has a checksum; 0 stands
+ * for none, or for one that lies in a damaged part of the table. The superblock,
+ * the table and the journal have none: they are read by the code that proves
+ * them, and nothing else is read from there. */
+static int block_sound(const ixfs_vol_t *vol, uint32_t block, const void *buf)
+{
+    const struct ixfs_superblock *sb = &vol->sb;
+    uint32_t crc;
+
+    if (!vol->sums || block >= sb->s_total_blocks || block / IXFS_CSUMS_PER_BLOCK >= sb->s_checksum_blocks)
+        return 0;
+    crc = crc32c(buf, IXFS_BLOCK_SIZE);
+    return vol->sums[block] == (crc ? crc : 1u);
+}
+
+/* A block as the last transaction leaves it, whatever vouches for it. */
+static int read_current(const ixfs_vol_t *vol, uint32_t block, void *buf)
+{
+    const struct ixfs_journal_desc *d = (const struct ixfs_journal_desc *)vol->txn;
+
+    for (uint32_t i = 0; i < vol->txn_count; i++)
+        if (d->jd_target[i].jt_block == block) {
+            memcpy(buf, vol->txn + (size_t)(i + 1u) * IXFS_BLOCK_SIZE, IXFS_BLOCK_SIZE);
+            return 0;
+        }
+    return ixfs_disk_read_block(vol->disk, block, buf);
+}
+
+int ixfs_read_block(const ixfs_vol_t *vol, uint32_t block, void *buf)
+{
+    if (block >= vol->sb.s_total_blocks || read_current(vol, block, buf) != 0)
+        return -1;
+    return vol->sb.s_version < 3u || block_sound(vol, block, buf) ? 0 : -1;
+}
+
+/* Version 3: s_checksum covers all 512 bytes, itself taken as 0. */
+static int sb_sound(const struct ixfs_superblock *sb)
+{
+    struct ixfs_superblock s = *sb;
+
+    s.s_checksum = 0;
+    return crc32c(&s, sizeof(s)) == sb->s_checksum;
+}
+
+/* Load the last recorded transaction, by the kernel's rules (ixfs_disk.h). 0 when there is none or
+ * it is loaded, -1 when the journal is damaged: then nothing of it is used. */
+static int load_last_transaction(ixfs_vol_t *vol)
+{
+    struct ixfs_journal_record rec[2];
+    const struct ixfs_journal_record *last;
+    uint8_t blk[IXFS_BLOCK_SIZE], *mem;
+    uint32_t i, start;
+
+    for (i = 0; i < 2u; i++) {
+        if (ixfs_disk_read_block(vol->disk, ixfs_journal_area(&vol->sb, i), blk) != 0)
+            return -1;
+        memcpy(&rec[i], blk, sizeof(rec[i]));
+    }
+    if (ixfs_journal_last(&vol->sb, rec, crc32c, &last) != 0)
+        return -1;
+    if (!last)
+        return 0;
+    mem = malloc((size_t)(last->jr_count + 1u) * IXFS_BLOCK_SIZE);
+    if (!mem)
+        return -1;
+    start = ixfs_journal_area(&vol->sb, last->jr_seq) + 1u;
+    for (i = 0; i <= last->jr_count; i++)
+        if (ixfs_disk_read_block(vol->disk, start + i, mem + (size_t)i * IXFS_BLOCK_SIZE) != 0)
+            break;
+    if (i <= last->jr_count || !ixfs_transaction_sound(&vol->sb, last, mem, crc32c)) {
+        free(mem);
+        return -1;
+    }
+    vol->txn = mem;
+    vol->txn_count = last->jr_count;
+    memcpy(&vol->sb, mem + (size_t)last->jr_count * IXFS_BLOCK_SIZE, sizeof(vol->sb));
+    return 0;
+}
+
+/* Load the checksum table, the last transaction's copy where it has one. -1
+ * when part of it is damaged: the blocks that part covers then do not read. 1
+ * when every part is whole but one is older than the superblock: which one
+ * cannot be told, so what reads may be older than what was last saved. */
+static int load_checksums(ixfs_vol_t *vol)
+{
+    const uint32_t n = vol->sb.s_checksum_blocks;
+    uint32_t blk[IXFS_BLOCK_SIZE / sizeof(uint32_t)], *own, bi;
+    int rc = 0;
+
+    own = calloc(n, sizeof(uint32_t));
+    vol->sums = calloc((size_t)n * IXFS_CSUMS_PER_BLOCK, sizeof(uint32_t));
+    if (!own || !vol->sums) {
+        free(own);
+        return -1;
+    }
+    for (bi = 0; bi < n; bi++) {
+        uint32_t stored;
+
+        if (read_current(vol, vol->sb.s_checksum_start + bi, blk) != 0) {
+            rc = -1;
+            continue;
+        }
+        stored = blk[IXFS_CSUMS_PER_BLOCK];
+        blk[IXFS_CSUMS_PER_BLOCK] = bi;
+        own[bi] = crc32c(blk, sizeof(blk));
+        if (own[bi] == stored)
+            memcpy(vol->sums + (size_t)bi * IXFS_CSUMS_PER_BLOCK, blk, IXFS_CSUMS_PER_BLOCK * sizeof(uint32_t));
+        else
+            rc = -1;
+    }
+    if (rc == 0 && crc32c(own, n * (uint32_t)sizeof(uint32_t)) != vol->sb.s_table_crc)
+        rc = 1;
+    free(own);
+    return rc;
+}
+
+ixfs_vol_t *ixfs_open(ixfs_disk_ctx_t *disk)
+{
+    ixfs_vol_t *vol;
+    uint8_t block_buf[IXFS_BLOCK_SIZE];
+
+    if (ixfs_disk_read_block(disk, 0, block_buf) != 0) {
+        fprintf(stderr, "ixfs: failed to read superblock\n");
+        return NULL;
+    }
+
+    vol = calloc(1, sizeof(ixfs_vol_t));
+    if (!vol)
+        return NULL;
+
+    vol->disk = disk;
+    memcpy(&vol->sb, block_buf, sizeof(struct ixfs_superblock));
+
+    if (vol->sb.s_magic != IXFS_MAGIC) {
+        fprintf(stderr, "ixfs: bad magic 0x%08X (expected 0x%08X)\n",
+                vol->sb.s_magic, IXFS_MAGIC);
+        free(vol);
+        return NULL;
+    }
+
+    if (vol->sb.s_version == 0 || vol->sb.s_version > IXFS_VERSION) {
+        fprintf(stderr, "ixfs: unsupported version %u (1 to %u)\n",
+                vol->sb.s_version, IXFS_VERSION);
+        free(vol);
+        return NULL;
+    }
+
+    if ((vol->sb.s_version >= 3u && !sb_sound(&vol->sb)) ||
+        !ixfs_layout_sound(&vol->sb, disk->part_size / IXFS_BLOCK_SIZE)) {
+        fprintf(stderr, "ixfs: the superblock is damaged: nothing says where the files are\n");
+        free(vol);
+        return NULL;
+    }
+    if (vol->sb.s_version >= 3u) {
+        const int journal = load_last_transaction(vol), sums = load_checksums(vol);
+
+        if (journal != 0)
+            fprintf(stderr, "ixfs: the journal is damaged: reading the disk without its last transaction\n");
+        if (journal != 0 && sums != 0) {    /* blocks of two transactions, and nothing tells them apart */
+            fprintf(stderr, "ixfs: and so is the checksum table: the volume cannot be read\n");
+            ixfs_close(vol);
+            return NULL;
+        }
+        switch (sums) {
+        case 0:
+            break;
+        case 1:
+            fprintf(stderr, "ixfs: part of the checksum table is an older copy: files may read as they were before "
+                            "the last save\n");
+            break;
+        default:
+            fprintf(stderr, "ixfs: the checksum table is damaged: what it covers cannot be read\n");
+        }
+    }
+    return vol;
+}
+
+void ixfs_close(ixfs_vol_t *vol)
+{
+    if (!vol) return;
+    free(vol->txn);
+    free(vol->sums);
+    free(vol);
+}
+
+/* --- Inode operations --- */
+
+static int inode_exists(const ixfs_vol_t *vol, uint32_t ino)
+{
+    return ino >= IXFS_ROOT_INODE && ino < vol->sb.s_total_inodes &&
+           ino / IXFS_INODES_PER_BLOCK < vol->sb.s_inode_blocks;
+}
+
+/* The entries directory DIR says it has, in *SLOTS no more than its extents, and the volume, have
+ * room for: 0, or -1 when it says more than that, and part of it cannot be seen. */
+static int dir_slots(const ixfs_vol_t *vol, const struct ixfs_inode *dir, uint32_t *slots)
+{
+    const uint64_t n = dir->i_size / sizeof(struct ixfs_dir_entry);
+    uint64_t room = 0;
+
+    for (uint32_t i = 0; i < ixfs_extents_of(dir); i++)
+        room += dir->i_extents[i].e_count;
+    if (room > vol->sb.s_total_blocks)
+        room = vol->sb.s_total_blocks;
+    room *= IXFS_DIRENTS_PER_BLOCK;
+    if (room > 0xFFFFFFF0u)
+        room = 0xFFFFFFF0u;             /* whole blocks, and the slot after the last still counts */
+    *slots = (uint32_t)(n < room ? n : room);
+    return n <= room ? 0 : -1;
+}
+
+/* The last slot of the directory block slot I is in: the next one is in another. */
+static uint32_t last_of_block(uint32_t i)
+{
+    return i | (uint32_t)(IXFS_DIRENTS_PER_BLOCK - 1u);
+}
+
+/* An entry's name ends within its field. */
+static int name_ends(const struct ixfs_dir_entry *de)
+{
+    return memchr(de->d_name, 0, IXFS_MAX_NAME) != NULL;
+}
+
+int ixfs_read_inode(ixfs_vol_t *vol, uint32_t ino, struct ixfs_inode *inode)
+{
+    uint32_t inodes_per_block = IXFS_BLOCK_SIZE / sizeof(struct ixfs_inode);
+    uint32_t block = vol->sb.s_inode_start + (ino / inodes_per_block);
+    uint32_t offset = (ino % inodes_per_block) * sizeof(struct ixfs_inode);
+    uint8_t block_buf[IXFS_BLOCK_SIZE];
+
+    if (!inode_exists(vol, ino) || ixfs_read_block(vol, block, block_buf) != 0)
+        return -1;
+
+    memcpy(inode, block_buf + offset, sizeof(struct ixfs_inode));
+    return 0;
+}
+
+uint32_t ixfs_extent_lookup(const struct ixfs_inode *inode, uint64_t file_block)
+{
+    return ixfs_extent_block(inode, file_block);
+}
+
+/* --- Directory operations --- */
+
+int ixfs_readdir(ixfs_vol_t *vol, const struct ixfs_inode *dir_inode,
+                 ixfs_readdir_cb callback, void *ctx)
+{
+    uint32_t total_entries;
+    uint8_t block_buf[IXFS_BLOCK_SIZE];
+    int rc = dir_slots(vol, dir_inode, &total_entries);
+
+    for (uint32_t i = 0; i < total_entries; i++) {
+        uint32_t blk_idx = i / IXFS_DIRENTS_PER_BLOCK;
+        uint32_t blk_off = i % IXFS_DIRENTS_PER_BLOCK * (uint32_t)sizeof(struct ixfs_dir_entry);
+        uint32_t disk_block;
+        const struct ixfs_dir_entry *de;
+
+        disk_block = ixfs_extent_lookup(dir_inode, blk_idx);
+        if (disk_block == 0 || ixfs_read_block(vol, disk_block, block_buf) != 0) {
+            rc = -1;
+            i = last_of_block(i);
+            continue;
+        }
+
+        de = (const struct ixfs_dir_entry *)(block_buf + blk_off);
+
+        /* Skip free/deleted entries */
+        if (de->d_inode == 0)
+            continue;
+        if (!name_ends(de)) {
+            rc = -1;
+            continue;
+        }
+
+        /* Skip . and .. */
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' ||
+             (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+
+        /* Read the inode for this entry */
+        struct ixfs_inode entry_inode;
+        if (ixfs_read_inode(vol, de->d_inode, &entry_inode) != 0) {
+            rc = -1;
+            continue;
+        }
+
+        if (callback(de, &entry_inode, ctx) != 0)
+            return 0;  /* caller requested stop */
+    }
+
+    return rc;
+}
+
+uint32_t ixfs_lookup(ixfs_vol_t *vol, const struct ixfs_inode *dir_inode,
+                     const char *name)
+{
+    uint32_t total_entries;
+    const int cut = dir_slots(vol, dir_inode, &total_entries);
+    uint8_t block_buf[IXFS_BLOCK_SIZE];
+
+    for (uint32_t i = 0; i < total_entries; i++) {
+        uint32_t blk_idx = i / IXFS_DIRENTS_PER_BLOCK;
+        uint32_t blk_off = i % IXFS_DIRENTS_PER_BLOCK * (uint32_t)sizeof(struct ixfs_dir_entry);
+        uint32_t disk_block;
+        const struct ixfs_dir_entry *de;
+
+        disk_block = ixfs_extent_lookup(dir_inode, blk_idx);
+        if (disk_block == 0 || ixfs_read_block(vol, disk_block, block_buf) != 0)
+            return IXFS_LOOKUP_ERROR;
+
+        de = (const struct ixfs_dir_entry *)(block_buf + blk_off);
+
+        if (de->d_inode != 0 && !name_ends(de))
+            return IXFS_LOOKUP_ERROR;
+        if (de->d_inode != 0 && strcmp(de->d_name, name) == 0)
+            return de->d_inode;
+    }
+
+    return cut ? IXFS_LOOKUP_ERROR : 0;     /* not found, or not where it can be seen */
+}
+
+/* --- File data --- */
+
+int64_t ixfs_read_data(ixfs_vol_t *vol, const struct ixfs_inode *inode,
+                       uint64_t offset, void *buf, uint64_t len)
+{
+    uint8_t *dst = (uint8_t *)buf;
+    uint64_t remaining;
+    uint64_t total_read = 0;
+
+    /* Clamp to file size */
+    if (offset >= inode->i_size)
+        return 0;
+    remaining = inode->i_size - offset;
+    if (len > remaining)
+        len = remaining;
+
+    /* Handle inline files (data stored directly in extent area) */
+    if (inode->i_extent_flags & IXFS_INLINE) {
+        if (offset >= IXFS_INLINE_MAX)
+            return 0;
+        if (len > IXFS_INLINE_MAX - offset)
+            len = IXFS_INLINE_MAX - offset;
+        memcpy(dst, (const uint8_t *)inode->i_extents + offset, len);
+        return (int64_t)len;
+    }
+
+    /* Read block by block */
+    while (len > 0) {
+        uint64_t file_block = offset / IXFS_BLOCK_SIZE;
+        uint32_t blk_off = (uint32_t)(offset % IXFS_BLOCK_SIZE);
+        uint32_t chunk = IXFS_BLOCK_SIZE - blk_off;
+        uint32_t disk_block;
+        uint8_t block_buf[IXFS_BLOCK_SIZE];
+
+        if (chunk > len)
+            chunk = (uint32_t)len;
+
+        disk_block = ixfs_extent_lookup(inode, file_block);
+        if (disk_block == 0) {
+            /* Hole -- zero fill */
+            memset(dst, 0, chunk);
+        } else {
+            if (ixfs_read_block(vol, disk_block, block_buf) != 0)
+                return (total_read > 0) ? (int64_t)total_read : -1;
+            memcpy(dst, block_buf + blk_off, chunk);
+        }
+
+        dst += chunk;
+        offset += chunk;
+        len -= chunk;
+        total_read += chunk;
+    }
+
+    return (int64_t)total_read;
+}

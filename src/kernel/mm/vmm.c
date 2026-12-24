@@ -1,0 +1,3325 @@
+/* ============================================================================
+ * vmm.c -- Virtual Memory Manager (x86-64 4-level paging)
+ *
+ * Takes over the boot-time page tables built by the UEFI bootloader
+ * (setup_page_tables() in src/boot/uefi/bootx64.c) and provides fine-grained
+ * 4 KiB page mapping via the PML4 -> PDPT -> PD -> PT hierarchy. There is no
+ * assembly entry stub in the kernel; the bootloader loads CR3 and calls
+ * kernel_main directly.
+ *
+ * The loader's page tables identity-map the first 4 GiB with 2 MiB pages until
+ * vmm_retire_identity_map() takes that map out at the end of Phase 0.
+ * This VMM adds the ability to map individual 4 KiB pages for dynamic use
+ * (heap, userspace, device MMIO, etc).
+ *
+ * Page table structure (x86-64):
+ *   Virtual address: [PML4 idx][PDPT idx][PD idx][PT idx][offset]
+ *                     9 bits    9 bits    9 bits   9 bits  12 bits
+ *
+ * The canonical virtual layout this VMM will move to lives in
+ * include/kernel/mm/memmap.h (docs/infrastructure/kernel-address-space.md).
+ * Including it here keeps its _Static_assert layout gate live in every build.
+ * ============================================================================ */
+
+#include "kernel/mm/vmm.h"
+#include "kernel/mm/tlb.h"
+#include "kernel/pe.h"
+#include "kernel/exec.h"
+#include "libc/string.h"
+#include "kernel/mm/pmm.h"
+#include "kernel/mm/memmap.h"
+#include "kernel/mm/kimage.h"           /* MM_DMA_INVALID + vmm_dma_span contract */
+#include "kernel/mm/user_range.h"
+#include "kernel/mm/user_vm.h"
+#include "kernel/cpuid.h"
+#include "kernel/idt.h"
+#include "kernel/klog.h"
+#include "kernel/drivers/framebuffer.h"
+#include "kernel/mm/swap.h"
+#include "kernel/mm/mmap.h"
+#include "kernel/panic.h"
+#include "kernel/except.h"              /* #PF triage: EXCEPTION_RECORD/CONTEXT + dispatch ABI */
+#include "kernel/wer.h"                  /* WerpReportFault -- serial WER hook on the user terminal */
+#include "kernel/boot_halt.h"           /* boot_halt: fatal NX-policy enforcement failure */
+#include "kernel/bugcheck.h"            /* KeBugCheckEx: pt_walk hard-error on a corrupt PTE */
+#include "kernel/pe_loader.h"           /* pe_root_clone_consistent */
+#include "kernel/sched/spinlock.h"      /* s_mmio_lock: SMP-safe MMIO VA allocator (unconditional) */
+#include "kernel/sched/task.h"          /* task_exit: contain user-mode PE demand-zero OOM */
+#include "kernel/smp.h"                 /* smp_this_cpu() + MAX_CPUS: per-CPU #PF exception scratch */
+/* UNCONDITIONAL, and it must stay outside the KERNEL_TESTS guard below:
+ * page_fault_handler calls kread_u8_fixup_lookup on the production path, so
+ * test-gating this declaration breaks the release flavor (-UKERNEL_TESTS
+ * -Werror) while every test build stays green. */
+#include "kernel/cpu_security.h"        /* kread_u8_fixup_lookup: guarded-read routing */
+#ifdef KERNEL_TESTS
+#include "kernel/sched/irql.h"          /* KeGetCurrentIrql for thread-context gate */
+#include "kernel/sched/task.h" /* task_current() for task-filter gate */
+#endif
+
+/* pte_t and PTE_ADDR_MASK now live in vmm.h (shared with swap.c walkers). */
+
+#ifdef KERNEL_TESTS
+/* Test-only vmm_map fault injection (kernel-test-harness roadmap). Same shape as the
+ * kmalloc/pmm hooks: IRQL gate, task filter, max-injections cap,
+ * per-CPU countdown. On fire, vmm_map_page returns -1 without touching
+ * page tables, so the caller's partial-map rollback path is exercised. */
+static uint64_t s_vmm_map_fault_injections;
+
+static int vmm_map_fault_should_fire(void)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return 0;
+    struct per_cpu_data *pc = smp_this_cpu();
+    if (!pc || !pc->vmm_map_fail_countdown)
+        return 0;
+
+    if (pc->vmm_map_fail_task_pid != 0) {
+        struct task *t = task_current();
+        if (!t || t->pid != pc->vmm_map_fail_task_pid)
+            return 0;
+    }
+    if (pc->vmm_map_fail_max_injections != 0 &&
+        pc->vmm_map_fail_fired_counter >= pc->vmm_map_fail_max_injections) {
+        return 0;
+    }
+    if (--pc->vmm_map_fail_countdown != 0)
+        return 0;
+
+    __atomic_fetch_add(&s_vmm_map_fault_injections, 1ull, __ATOMIC_RELAXED);
+    pc->vmm_map_fail_fired_counter++;
+    /* auto-reload for multi-fire: see the heap-side comment. */
+    if (pc->vmm_map_fail_max_injections != 0 &&
+        pc->vmm_map_fail_fired_counter < pc->vmm_map_fail_max_injections) {
+        pc->vmm_map_fail_countdown = 1;
+    }
+    return 1;
+}
+
+void vmm_map_fail_countdown_set(uint32_t n) { smp_this_cpu()->vmm_map_fail_countdown = n; }
+void vmm_map_fail_countdown_clear(void)    { smp_this_cpu()->vmm_map_fail_countdown = 0; }
+void vmm_map_fail_next(void)               { smp_this_cpu()->vmm_map_fail_countdown = 1; }
+uint64_t vmm_map_fail_injections_triggered(void)
+{
+    return __atomic_load_n(&s_vmm_map_fault_injections, __ATOMIC_RELAXED);
+}
+void vmm_map_fail_task_filter_set(uint32_t task_pid)
+{
+    struct per_cpu_data *pc = smp_this_cpu();
+    pc->vmm_map_fail_task_pid     = task_pid;
+    pc->vmm_map_fail_fired_counter = 0;
+}
+void vmm_map_fail_task_filter_clear(void)  { smp_this_cpu()->vmm_map_fail_task_pid = 0; }
+void vmm_map_fail_max_injections_set(uint32_t max)
+{
+    struct per_cpu_data *pc = smp_this_cpu();
+    pc->vmm_map_fail_max_injections = max;
+    pc->vmm_map_fail_fired_counter  = 0;
+}
+void vmm_map_fail_max_injections_clear(void)
+{
+    struct per_cpu_data *pc = smp_this_cpu();
+    pc->vmm_map_fail_max_injections = 0;
+    pc->vmm_map_fail_fired_counter  = 0;
+}
+uint32_t vmm_map_fail_fired_counter(void)
+{
+    return smp_this_cpu()->vmm_map_fail_fired_counter;
+}
+#endif /* KERNEL_TESTS */
+
+/* Number of entries per page table level */
+#define PT_ENTRIES 512
+
+/* PTE_ADDR_MASK moved to vmm.h (shared with swap.c). */
+
+/* 1 GiB page alignment: lower 30 bits must be zero */
+#define GIB_ALIGN_MASK  0x3FFFFFFFULL
+#define GIB_SIZE        (1ULL << 30)
+
+/* Kernel root page table as the HHDM WALK pointer (section 9 walker
+ * conversion): the physical root translated through the direct map, so every
+ * walker dereferences it safely once the identity map is gone. Written ONCE in
+ * vmm_init on the BSP before any AP starts, read-only afterwards, so no lock is
+ * needed. The PHYSICAL root (the value loaded raw into CR3) is NOT stored as a
+ * second global -- it is derived on demand via mm_hhdm_to_phys(kernel_pml4) in
+ * vmm_get_kernel_cr3(). This keeps the phys-vs-walk split (spec item 1) at zero
+ * new BSS cost: a second static pointer trips the zero-headroom BSS ceiling
+ * that section 7 has not yet retired, which would break section 9's
+ * independent-bootability guarantee. */
+static pte_t *kernel_pml4;
+
+/* --- Address decomposition --- */
+
+static inline uint64_t pml4_index(uintptr_t addr)
+{
+    return (addr >> 39) & 0x1FF;
+}
+
+static inline uint64_t pdpt_index(uintptr_t addr)
+{
+    return (addr >> 30) & 0x1FF;
+}
+
+static inline uint64_t pd_index(uintptr_t addr)
+{
+    return (addr >> 21) & 0x1FF;
+}
+
+static inline uint64_t pt_index(uintptr_t addr)
+{
+    return (addr >> 12) & 0x1FF;
+}
+
+/* --- CR3 helpers --- */
+
+static inline uintptr_t read_cr3(void)
+{
+    uintptr_t val;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(val));
+    return val;
+}
+
+static inline uintptr_t read_cr2(void)
+{
+    uintptr_t val;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(val));
+    return val;
+}
+
+static inline void write_cr3(uintptr_t val)
+{
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(val) : "memory");
+}
+
+/* --- TLB management --- */
+
+void vmm_flush_tlb(uintptr_t virt)
+{
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+/* Serializes page-table walks and leaf stores, in the kernel's root and in the
+ * process roots. */
+static spinlock_t s_vmm_pt_lock = SPINLOCK_INIT;
+
+void vmm_flush_tlb_all(void)
+{
+    write_cr3(read_cr3());
+}
+
+/* --- Zero a page-sized allocation --- */
+
+static void zero_page(uintptr_t phys_addr)
+{
+    /* Write through the HHDM alias, not the raw physical address: a freshly
+     * allocated page-table frame is zeroed here before it is installed, and
+     * that write must land through a mapping that outlives the identity map. */
+    uint64_t *page = (uint64_t *)pt_walk(phys_addr);
+    uint32_t i;
+    for (i = 0; i < VMM_PAGE_SIZE / 8; i++)
+        page[i] = 0;
+}
+
+/* --- Page table walking / creation --- */
+
+/* The single sanctioned page-table dereference primitive (see vmm.h). Kept
+ * non-inline so its body exists once rather than at every walk site -- the
+ * inlined form pushed the kernel image over the pre-section-7 user ceiling. */
+pte_t *pt_walk(uintptr_t phys)
+{
+    void *v = mm_phys_to_hhdm(phys);
+    if (!v)
+        KeBugCheckEx(BUGCHECK_CRITICAL_STRUCTURE_CORRUPTION,
+                     (uint64_t)phys, 0, 0, 0);
+    return (pte_t *)v;
+}
+
+/*
+ * Get or create a page table at the next level.
+ * If 'create' is true and the entry doesn't exist, allocates a new frame.
+ * Returns pointer to the next-level table, or NULL on failure.
+ */
+static pte_t *get_or_create_table(pte_t *table, uint64_t index, int create,
+                                   uint64_t leaf_flags)
+{
+    pte_t entry = table[index];
+
+    /* If already present, return the next-level table as an HHDM walk
+     * pointer (pt_walk) -- and propagate the User bit upward if the caller
+     * is installing a
+     * user-mode leaf PTE. Intermediate levels (PML4/PDPT/PD) must have
+     * the User bit set at EVERY level for ring-3 page walks to
+     * succeed; without this, a leaf PTE with VMM_FLAG_USER still
+     * faults on user-mode access because the CPU's page walk rejects
+     * the first kernel-only intermediate entry. Bug surfaced by the
+     * user-mode binary format loader coverage probe with PE (ERR=0x15:
+     * present + user + instruction fetch at ImageBase). */
+    if (entry & VMM_FLAG_PRESENT) {
+        /* If it's a huge page (2 MiB), we can't drill down further */
+        if (entry & VMM_FLAG_HUGE)
+            return (pte_t *)0;
+
+        if (leaf_flags & VMM_FLAG_USER)
+            table[index] = entry | VMM_FLAG_USER;
+
+        return pt_walk(entry & PTE_ADDR_MASK);
+    }
+
+    /* Not present -- create if requested */
+    if (!create)
+        return (pte_t *)0;
+
+    /* Allocate a new page for the table */
+    uintptr_t new_frame = pmm_alloc_frame();
+    if (new_frame == 0)
+        return (pte_t *)0;   /* out of memory */
+
+    /* Zero the new table */
+    zero_page(new_frame);
+
+    /* Install the entry: present + writable, plus User if the leaf
+     * is a user-mode mapping. x86-64 requires User at every level
+     * for ring-3 walks; without this the CPU faults with ERR=0x15
+     * (present + user + instr fetch) on the first user access that
+     * traverses this freshly-created intermediate table. */
+    uint64_t intermediate = VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE;
+    if (leaf_flags & VMM_FLAG_USER)
+        intermediate |= VMM_FLAG_USER;
+    table[index] = new_frame | intermediate;
+
+    return pt_walk(new_frame);
+}
+
+static void vmm_reclaim_empty_tables_locked(uintptr_t virt);
+
+/* The root a virtual address is mapped in: the one this CPU runs on for a
+ * user address, the kernel's for any other (every root shares its upper
+ * half). Under s_vmm_pt_lock, whose holder cannot be switched away. */
+static pte_t *vmm_root_of(uintptr_t virt)
+{
+    return virt < MM_USER_END ? pt_walk(read_cr3() & PTE_ADDR_MASK) : kernel_pml4;
+}
+
+uintptr_t vmm_active_root(void)
+{
+    return read_cr3() & PTE_ADDR_MASK;
+}
+
+/* The 4 KiB leaf slot of `virt` under `root`, or NULL: a table is absent (and
+ * could not be made, with `create`), or a huge page covers the address. A USER
+ * bit in leaf_flags is given to every level above the leaf. */
+static pte_t *leaf_slot(pte_t *root, uintptr_t virt, int create, uint64_t leaf_flags)
+{
+    pte_t *t = get_or_create_table(root, pml4_index(virt), create, leaf_flags);
+
+    if (t)
+        t = get_or_create_table(t, pdpt_index(virt), create, leaf_flags);
+    if (t)
+        t = get_or_create_table(t, pd_index(virt), create, leaf_flags);
+    return t ? &t[pt_index(virt)] : (pte_t *)0;
+}
+
+/* --- Public API --- */
+
+int vmm_map_page(uintptr_t virt, uintptr_t phys, uint64_t flags)
+{
+    uint64_t rflags, old_pte;
+    pte_t *leaf;
+
+#ifdef KERNEL_TESTS
+    /* fault-inject -- check BEFORE any page-table modification so a
+     * forced failure leaves PTE state byte-identical to a real OOM. */
+    if (vmm_map_fault_should_fire())
+        return -1;
+#endif
+
+    virt &= ~((uintptr_t)0xFFF);
+    phys &= ~((uintptr_t)0xFFF);
+
+    /* Nothing in the kernel half is for ring 3. */
+    if (virt >= MM_USER_END && (flags & VMM_FLAG_USER))
+        return -1;
+
+    /* Clear NX flag if CPU doesn't support it (older hardware) */
+    if (!cpu_has(CPU_FEATURE_NX))
+        flags &= ~VMM_FLAG_NX;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    /* A process root holds a copy of the kernel's upper top-level entries, so
+     * they are all made in vmm_init() and none is added here. */
+    if (virt >= MM_USER_END && !(kernel_pml4[pml4_index(virt)] & VMM_FLAG_PRESENT)) {
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        klog(LOG_ERROR, "mm", "vmm_map_page: no kernel window holds 0x%x", (uint64_t)virt);
+        return -1;
+    }
+    leaf = leaf_slot(vmm_root_of(virt), virt, 1, flags);
+    if (!leaf) {
+        vmm_reclaim_empty_tables_locked(virt);
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        return -1;
+    }
+    /* A displaced swap marker's slot is released after unlocking. */
+    old_pte = *leaf;
+    *leaf = phys | flags;
+    vmm_flush_tlb(virt);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    if (SWAP_IS_SWAPPED(old_pte))
+        swap_release_slot(SWAP_DECODE_PTE(old_pte));
+    return 0;
+}
+
+/* `flush` 0: the caller invalidates the page itself before it relies on it
+ * being gone (an acknowledged shootdown does). */
+static void unmap_page(uintptr_t virt, int free_frame, int flush)
+{
+    uint64_t rflags;
+    pte_t *leaf, raw;
+
+    virt &= ~((uintptr_t)0xFFF);
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    leaf = leaf_slot(vmm_root_of(virt), virt, 0, 0);
+    if (!leaf) {
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        return;
+    }
+    raw = *leaf;
+    *leaf = 0;
+    if (flush)
+        vmm_flush_tlb(virt);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+
+    /* A swapped-out page's entry names its slot, not a frame. */
+    if (SWAP_IS_SWAPPED(raw))
+        swap_release_slot(SWAP_DECODE_PTE(raw));
+    else if (free_frame && (raw & PTE_ADDR_MASK))
+        pmm_free_frame(raw & PTE_ADDR_MASK);
+}
+
+void vmm_unmap_page(uintptr_t virt, int free_frame)
+{
+    unmap_page(virt, free_frame, 1);
+}
+
+static int pt_table_is_empty(const pte_t *table)
+{
+    uint32_t i;
+    for (i = 0; i < PT_ENTRIES; i++) {
+        if (table[i] != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static void vmm_reclaim_empty_tables_locked(uintptr_t virt)
+{
+    const uint64_t index[3] = { pml4_index(virt), pdpt_index(virt), pd_index(virt) };
+    pte_t *t[4];
+    int n;
+
+    /* Never the first 4 GiB, whose tables user_vm.c and the kernel root's image
+     * window rely on, or the kernel half, which every root shares. */
+    if (virt < MM_USER_LOW_IDENTITY_END || virt >= MM_USER_END)
+        return;
+    t[0] = vmm_root_of(virt);
+    for (n = 0; n < 3; n++) {
+        pte_t e = t[n][index[n]];
+
+        if (!(e & VMM_FLAG_PRESENT) || (e & VMM_FLAG_HUGE))
+            break;
+        t[n + 1] = pt_walk(e & PTE_ADDR_MASK);
+    }
+    while (n > 0 && pt_table_is_empty(t[n])) {
+        uintptr_t frame = t[n - 1][index[n - 1]] & PTE_ADDR_MASK;
+
+        t[n - 1][index[n - 1]] = 0;
+        vmm_flush_tlb_all();
+        pmm_free_frame(frame);
+        n--;
+    }
+}
+
+void vmm_reclaim_empty_tables(uintptr_t virt)
+{
+    uint64_t rflags;
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    vmm_reclaim_empty_tables_locked(virt);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+}
+
+/* Software-ignored PTE bits 52..56 used to stash prior permission bits (52..55)
+ * plus a non-zero modified-leaf marker (bit 56, VMM_WAS_VALID) across an
+ * unlocked batched SMP TLB shootdown so vmm_protect_range() can roll back every
+ * modified page atomically without allocating memory, including backed
+ * PROT_NONE / PAGE_NOACCESS pages whose prior permission bits are all zero. */
+#define VMM_WAS_SHIFT   52u
+#define VMM_WAS_PRESENT (1ULL << (VMM_WAS_SHIFT + 0u))
+#define VMM_WAS_WRITE   (1ULL << (VMM_WAS_SHIFT + 1u))
+#define VMM_WAS_USER    (1ULL << (VMM_WAS_SHIFT + 2u))
+#define VMM_WAS_NX      (1ULL << (VMM_WAS_SHIFT + 3u))
+#define VMM_WAS_VALID   (1ULL << (VMM_WAS_SHIFT + 4u))
+#define VMM_WAS_MASK    (0x1FULL << VMM_WAS_SHIFT)
+#define VMM_PROT_BITS   (VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_NX)
+
+static inline uint64_t vmm_pack_was(uint64_t pte)
+{
+    uint64_t w = VMM_WAS_VALID;
+    if (pte & VMM_FLAG_PRESENT)  w |= VMM_WAS_PRESENT;
+    if (pte & VMM_FLAG_WRITABLE) w |= VMM_WAS_WRITE;
+    if (pte & VMM_FLAG_USER)     w |= VMM_WAS_USER;
+    if (pte & VMM_FLAG_NX)       w |= VMM_WAS_NX;
+    return w;
+}
+
+static inline uint64_t vmm_unpack_was(uint64_t pte)
+{
+    uint64_t f = 0ULL;
+    if (pte & VMM_WAS_PRESENT) f |= VMM_FLAG_PRESENT;
+    if (pte & VMM_WAS_WRITE)   f |= VMM_FLAG_WRITABLE;
+    if (pte & VMM_WAS_USER)    f |= VMM_FLAG_USER;
+    if (pte & VMM_WAS_NX)      f |= VMM_FLAG_NX;
+    return f;
+}
+
+int vmm_prot_to_flags(uint32_t prot, uint64_t *out_flags)
+{
+    uint64_t f = 0ULL;
+    if (!out_flags || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0u)
+        return -1;
+    if (prot == PROT_NONE) {
+        *out_flags = 0ULL;
+        return 0;
+    }
+    f = VMM_FLAG_PRESENT | VMM_FLAG_USER;
+    if (prot & PROT_WRITE)
+        f |= VMM_FLAG_WRITABLE;
+    if (!(prot & PROT_EXEC))
+        f |= VMM_FLAG_NX;
+    *out_flags = f;
+    return 0;
+}
+
+/* Bounded recovery shootdown rounds on rollback failure, matching
+ * user_vm.c:VM_UNDO_TRIES. A CPU that answers none of these rounds is dead
+ * and could retain revoked permissions, so we bugcheck rather than return
+ * incoherent page tables. */
+#define VMM_UNDO_TRIES 3u
+
+/* Transaction ownership flag serializing vmm_protect* calls across unlocked
+ * batched SMP TLB shootdowns and bounded recovery so VMM_WAS_* stashed bits
+ * and rollback state can never be clobbered by a concurrent call. Waiters
+ * service pending TLB shootdown requests so an IRQ-off contender can never
+ * stall the transaction holder's shootdown. */
+static volatile uint32_t s_vmm_prot_busy = 0u;
+
+/* Disable local interrupts while holding s_vmm_prot_busy so a timer tick can
+ * never preempt the transaction owner on this CPU and deadlock a same-CPU
+ * contender. Waiters service pending TLB shootdowns so an IRQ-off contender
+ * never stalls the owner's shootdown. */
+static uint64_t vmm_prot_tx_lock(void)
+{
+    uint64_t irq = local_irq_save();
+    while (__atomic_exchange_n(&s_vmm_prot_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        tlb_shootdown_service();
+        __asm__ volatile("pause");
+    }
+    return irq;
+}
+
+static void vmm_prot_tx_unlock(uint64_t irq)
+{
+    __atomic_store_n(&s_vmm_prot_busy, 0u, __ATOMIC_RELEASE);
+    local_irq_restore(irq);
+}
+
+/* Resolve the PT array covering `va` in `root`, or NULL if any upper table is
+ * absent or huge; writes the next VA past the absent/huge subtree to *skip_to
+ * so sparse range walks skip empty 512 GiB / 1 GiB / 2 MiB subtrees in O(1).
+ * Caller holds s_vmm_pt_lock. */
+static pte_t *vmm_pt_for_va(pte_t *root, uintptr_t va, int ensure_user,
+                            uintptr_t *skip_to)
+{
+    uint64_t pml4_i = pml4_index(va);
+    uint64_t pdpt_i = pdpt_index(va);
+    uint64_t pd_i   = pd_index(va);
+    pte_t *pdpt, *pd;
+
+    if (!(root[pml4_i] & VMM_FLAG_PRESENT)) {
+        *skip_to = (va & ~((1ULL << 39) - 1ULL)) + (1ULL << 39);
+        return (pte_t *)0;
+    }
+    if (ensure_user && !(root[pml4_i] & VMM_FLAG_USER))
+        root[pml4_i] |= VMM_FLAG_USER;
+    pdpt = (pte_t *)mm_phys_to_hhdm(root[pml4_i] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_i] & VMM_FLAG_PRESENT) || (pdpt[pdpt_i] & VMM_FLAG_HUGE)) {
+        *skip_to = (va & ~((1ULL << 30) - 1ULL)) + (1ULL << 30);
+        return (pte_t *)0;
+    }
+    if (ensure_user && !(pdpt[pdpt_i] & VMM_FLAG_USER))
+        pdpt[pdpt_i] |= VMM_FLAG_USER;
+    pd = (pte_t *)mm_phys_to_hhdm(pdpt[pdpt_i] & PTE_ADDR_MASK);
+    if (!(pd[pd_i] & VMM_FLAG_PRESENT) || (pd[pd_i] & VMM_FLAG_HUGE)) {
+        *skip_to = (va & ~((1ULL << 21) - 1ULL)) + (1ULL << 21);
+        return (pte_t *)0;
+    }
+    if (ensure_user && !(pd[pd_i] & VMM_FLAG_USER))
+        pd[pd_i] |= VMM_FLAG_USER;
+    *skip_to = (va & ~((1ULL << 21) - 1ULL)) + (1ULL << 21);
+    return (pte_t *)mm_phys_to_hhdm(pd[pd_i] & PTE_ADDR_MASK);
+}
+
+static int vmm_protect_range_internal(uintptr_t addr, uint64_t size,
+                                      uint64_t new_flags, int allow_unmapped)
+{
+    uintptr_t start, end, va;
+    uintptr_t first_mod = 0, last_mod = 0;
+    uint64_t pages, mod_count = 0, rflags, tx_irq;
+    uint32_t mod_pages, tries;
+    int ensure_user;
+    pte_t *root;
+
+    if (size == 0)
+        return 0;
+    start = addr & ~((uintptr_t)0xFFF);
+    /* Overflow-safe end computation */
+    if (size > 0x7FFFFFFFFFFFULL || addr + size < addr)
+        return -1;  /* reject overflow */
+    end = (addr + size + 0xFFFULL) & ~((uintptr_t)0xFFF);
+    if (end <= start)
+        return -1;  /* wrapped */
+    if (end > MM_USER_END && (new_flags & VMM_FLAG_USER))
+        return -1;
+    pages = (end - start) / VMM_PAGE_SIZE;
+    if (pages > 0xFFFFFFFFULL)
+        return -1;
+    if (!cpu_has(CPU_FEATURE_NX))
+        new_flags &= ~VMM_FLAG_NX;
+    new_flags &= VMM_PROT_BITS;
+    ensure_user = (new_flags & VMM_FLAG_USER) != 0;
+
+    tx_irq = vmm_prot_tx_lock();
+
+    /* Two-phase atomic validation + mutation under s_vmm_pt_lock, traversing
+     * by 2 MiB PT chunks and skipping absent subtrees in O(1) when
+     * allow_unmapped is set. */
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    root = vmm_root_of(start);
+    for (va = start; va < end;) {
+        uintptr_t chunk_end = end, stop;
+        pte_t *pt;
+        if (va >= MM_USER_END && start < MM_USER_END)
+            root = vmm_root_of(va);
+        pt = vmm_pt_for_va(root, va, 0, &chunk_end);
+        stop = (chunk_end < end && chunk_end > va) ? chunk_end : end;
+        if (!pt) {
+            if (allow_unmapped) {
+                va = stop;
+                continue;
+            }
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            vmm_prot_tx_unlock(tx_irq);
+            return -1;
+        }
+        for (; va < stop; va += VMM_PAGE_SIZE) {
+            pte_t e = pt[pt_index(va)];
+            if (e == 0) {
+                if (allow_unmapped)
+                    continue;
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                vmm_prot_tx_unlock(tx_irq);
+                return -1;
+            }
+            if (SWAP_IS_SWAPPED(e)) {
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                vmm_prot_tx_unlock(tx_irq);
+                return -1;
+            }
+        }
+    }
+    root = vmm_root_of(start);
+    for (va = start; va < end;) {
+        uintptr_t chunk_end = end, stop;
+        pte_t *pt;
+        if (va >= MM_USER_END && start < MM_USER_END)
+            root = vmm_root_of(va);
+        pt = vmm_pt_for_va(root, va, ensure_user, &chunk_end);
+        stop = (chunk_end < end && chunk_end > va) ? chunk_end : end;
+        if (!pt) {
+            va = stop;
+            continue;
+        }
+        for (; va < stop; va += VMM_PAGE_SIZE) {
+            pte_t *leaf = &pt[pt_index(va)];
+            pte_t e = *leaf;
+            uint64_t was;
+            if (e == 0 || (e & VMM_PROT_BITS) == new_flags)
+                continue;
+            was = vmm_pack_was(e);
+            *leaf = (e & ~(VMM_PROT_BITS | VMM_WAS_MASK)) | new_flags | was;
+            if (mod_count == 0)
+                first_mod = va;
+            last_mod = va;
+            mod_count++;
+        }
+    }
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+
+    if (mod_count == 0) {
+        vmm_prot_tx_unlock(tx_irq);
+        return 0;
+    }
+
+    /* tlb_shootdown() flushes the local range at tlb.c:144 and every online
+     * remote CPU in one batched round. */
+    mod_pages = (uint32_t)(((last_mod - first_mod) / VMM_PAGE_SIZE) + 1ULL);
+    if (tlb_shootdown(first_mod, mod_pages) != 0) {
+        uintptr_t mod_end = last_mod + VMM_PAGE_SIZE;
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        root = vmm_root_of(first_mod);
+        for (va = first_mod; va < mod_end;) {
+            uintptr_t chunk_end = mod_end, stop;
+            pte_t *pt;
+            if (va >= MM_USER_END && first_mod < MM_USER_END)
+                root = vmm_root_of(va);
+            pt = vmm_pt_for_va(root, va, 0, &chunk_end);
+            stop = (chunk_end < mod_end && chunk_end > va) ? chunk_end : mod_end;
+            if (!pt) {
+                va = stop;
+                continue;
+            }
+            for (; va < stop; va += VMM_PAGE_SIZE) {
+                pte_t *leaf = &pt[pt_index(va)];
+                pte_t e = *leaf;
+                if (e != 0 && !SWAP_IS_SWAPPED(e) && (e & VMM_WAS_VALID) != 0) {
+                    uint64_t old_prot = vmm_unpack_was(e);
+                    *leaf = (e & ~(VMM_PROT_BITS | VMM_WAS_MASK)) | old_prot;
+                }
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+
+        for (tries = 0; tlb_shootdown(first_mod, mod_pages) != 0; tries++) {
+            if (tries + 1u == VMM_UNDO_TRIES)
+                KeBugCheckEx(BUGCHECK_IOS_INVARIANT_VIOLATION,
+                             (uint64_t)first_mod, (uint64_t)mod_pages,
+                             new_flags, (uint64_t)tries);
+        }
+        vmm_prot_tx_unlock(tx_irq);
+        return -1;
+    }
+
+    {
+        uintptr_t mod_end = last_mod + VMM_PAGE_SIZE;
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        root = vmm_root_of(first_mod);
+        for (va = first_mod; va < mod_end;) {
+            uintptr_t chunk_end = mod_end, stop;
+            pte_t *pt;
+            if (va >= MM_USER_END && first_mod < MM_USER_END)
+                root = vmm_root_of(va);
+            pt = vmm_pt_for_va(root, va, 0, &chunk_end);
+            stop = (chunk_end < mod_end && chunk_end > va) ? chunk_end : mod_end;
+            if (!pt) {
+                va = stop;
+                continue;
+            }
+            for (; va < stop; va += VMM_PAGE_SIZE) {
+                pte_t *leaf = &pt[pt_index(va)];
+                pte_t e = *leaf;
+                if (e != 0 && !SWAP_IS_SWAPPED(e) && (e & VMM_WAS_VALID) != 0)
+                    (void)__atomic_fetch_and(leaf, ~VMM_WAS_MASK, __ATOMIC_RELEASE);
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    }
+    vmm_prot_tx_unlock(tx_irq);
+    return 0;
+}
+
+int vmm_protect_range(uintptr_t addr, uint64_t size, uint64_t new_flags)
+{
+    uintptr_t start, raw_end, end;
+    uint64_t pages;
+
+    if (size == 0)
+        return 0;
+    start = addr & ~((uintptr_t)0xFFF);
+    if (addr > ~(uintptr_t)0 - size)
+        return -1;
+    raw_end = addr + size;
+    if (raw_end > ~(uintptr_t)0 - (VMM_PAGE_SIZE - 1u))
+        return -1;
+    end = (raw_end + VMM_PAGE_SIZE - 1u) & ~((uintptr_t)0xFFF);
+    if (end <= start)
+        return -1;
+    pages = (uint64_t)(end - start) / VMM_PAGE_SIZE;
+    if (start < MM_USER_END && end <= MM_USER_END) {
+        uintptr_t active = vmm_active_root();
+        if (pe_overlaps_range(active, start, (uint64_t)(end - start))) {
+            return (pe_protect_range(active, start, pages, new_flags,
+                                     (int (*)(void *, uint64_t))0,
+                                     (void *)0) == PE_PROT_OK) ? 0 : -1;
+        }
+    }
+    return vmm_protect_range_internal(addr, size, new_flags, 0);
+}
+
+int vmm_protect(uintptr_t virt, uint64_t new_flags)
+{
+    return vmm_protect_range(virt & ~((uintptr_t)0xFFF),
+                             VMM_PAGE_SIZE, new_flags);
+}
+
+int vmm_protect_present_range(uintptr_t addr, uint64_t size, uint64_t new_flags)
+{
+    return vmm_protect_range_internal(addr, size, new_flags, 1);
+}
+
+/* Read-modify-write the PTE flag bits for one 4 KiB page, splitting a covering
+ * huge page first and PRESERVING all other flags (unlike vmm_protect, which
+ * replaces them wholesale). or_bits are set; and_clear bits are cleared. Local
+ * TLB flush only -- the caller must guarantee single-CPU context. Returns 0, or
+ * -1 if the page is absent or a split fails. Used by the UEFI runtime W^X pass
+ * (TODO-27 sec3). */
+static int vmm_pte_rmw(uintptr_t virt, uint64_t or_bits, uint64_t and_clear)
+{
+    pte_t *leaf;
+
+    if (vmm_split_huge_page(virt) != 0)         /* ensure a 4 KiB leaf PTE */
+        return -1;
+    leaf = leaf_slot(kernel_pml4, virt, 0, 0);
+    if (!leaf || !(*leaf & VMM_FLAG_PRESENT))
+        return -1;
+    if (!cpu_has(CPU_FEATURE_NX))               /* never set NX without CPU support */
+        or_bits &= ~VMM_FLAG_NX;
+    *leaf = (*leaf & ~and_clear) | or_bits;
+    vmm_flush_tlb(virt & ~((uintptr_t)0xFFF));
+    return 0;
+}
+
+/* Range helper for vmm_set_nx / vmm_set_ro: walk every 4 KiB page in
+ * [virt, virt+size), applying the RMW. Overflow-checked. */
+static int vmm_rmw_range(uintptr_t virt, uint64_t size,
+                         uint64_t or_bits, uint64_t and_clear)
+{
+    uintptr_t addr, end;
+    if (size == 0) return 0;
+    /* Overflow-check + derive [addr, end) from the ORIGINAL virt (not the
+     * floored addr) so an unaligned start still covers its tail page -- e.g.
+     * virt=0x1001,size=0x1000 must protect pages 0x1000 AND 0x2000. */
+    if (size > 0x7FFFFFFFFFFFu || virt + size < virt)
+        return -1;
+    addr = virt & ~((uintptr_t)0xFFF);
+    end = (virt + size + 0xFFFu) & ~((uintptr_t)0xFFF);
+    if (end < addr) return -1;
+    while (addr < end) {
+        if (vmm_pte_rmw(addr, or_bits, and_clear) != 0)
+            return -1;
+        addr += VMM_PAGE_SIZE;
+    }
+    return 0;
+}
+
+/* Mark a virtual range No-eXecute (sets PTE.NX), preserving R/W. */
+int vmm_set_nx(uintptr_t virt, uint64_t size)
+{
+    return vmm_rmw_range(virt, size, VMM_FLAG_NX, 0);
+}
+
+/* Mark a virtual range read-only (clears PTE.WRITABLE), preserving NX/exec. */
+int vmm_set_ro(uintptr_t virt, uint64_t size)
+{
+    return vmm_rmw_range(virt, size, 0, VMM_FLAG_WRITABLE);
+}
+
+/* Return the PTE flag bits for the 4 KiB page containing virt (0 if not present
+ * or inside an unsplit huge page). Read-only; used by W^X tests (TODO-27 sec3)
+ * to confirm vmm_set_nx/vmm_set_ro flipped the right bits. */
+uint64_t vmm_query_flags(uintptr_t virt)
+{
+    uint64_t raw = vmm_query_pte_raw(virt);
+
+    return (raw & VMM_FLAG_PRESENT) ? raw & ~PTE_ADDR_MASK : 0;
+}
+
+uint64_t vmm_query_pte_raw(uintptr_t virt)
+{
+    uint64_t rflags, out = 0;
+    const pte_t *leaf;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    leaf = leaf_slot(vmm_root_of(virt), virt, 0, 0);
+    if (leaf)
+        out = *leaf;
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return out;
+}
+
+unsigned int vmm_missing_table_levels(uintptr_t virt)
+{
+    pte_t *pdpt, *pd;
+    uint64_t rflags;
+    unsigned int missing = 3u;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    pdpt = get_or_create_table(vmm_root_of(virt), pml4_index(virt), 0, 0);
+    if (pdpt) {
+        missing = 2u;
+        pd = get_or_create_table(pdpt, pdpt_index(virt), 0, 0);
+        if (pd) {
+            missing = 1u;
+            if ((pd[pd_index(virt)] & VMM_FLAG_PRESENT) != 0u)
+                missing = 0u;   /* a PT, or a huge leaf that needs none */
+        }
+    }
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return missing;
+}
+
+uint64_t vmm_read_active_pte(uintptr_t virt)
+{
+    return vmm_read_active_leaf(virt, (uint32_t *)0);
+}
+
+uint64_t vmm_read_active_leaf(uintptr_t virt, uint32_t *level)
+{
+    uint64_t cr3, rflags, out = 0;
+    uint32_t lvl = 0;
+    uint32_t pml4_idx = (uint32_t)((virt >> 39) & 0x1FF);
+    uint32_t pdpt_idx = (uint32_t)((virt >> 30) & 0x1FF);
+    uint32_t pd_idx   = (uint32_t)((virt >> 21) & 0x1FF);
+    uint32_t pt_idx   = (uint32_t)((virt >> 12) & 0x1FF);
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    cr3 = read_cr3();
+    pte_t *pml4 = pt_walk(cr3 & PTE_ADDR_MASK);
+    if (!(pml4[pml4_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    pte_t *pdpt = pt_walk(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    if (pdpt[pdpt_idx] & VMM_FLAG_HUGE) {
+        out = pdpt[pdpt_idx];
+        lvl = 3;
+        goto done;
+    }
+    pte_t *pd = pt_walk(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    if (pd[pd_idx] & VMM_FLAG_HUGE) {
+        out = pd[pd_idx];
+        lvl = 2;
+        goto done;
+    }
+    pte_t *pt = pt_walk(pd[pd_idx] & PTE_ADDR_MASK);
+    out = pt[pt_idx];
+    if (out & VMM_FLAG_PRESENT)
+        lvl = 1;   /* a non-present PTE (zero or swapped out) maps nothing */
+done:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    if (level)
+        *level = lvl;
+    return out;
+}
+
+int vmm_cas_active_pte(uintptr_t virt, uint64_t pte_val, uintptr_t expected_phys)
+{
+    uint64_t cr3, rflags;
+    int rc = -1;
+    uint32_t pml4_idx = (uint32_t)((virt >> 39) & 0x1FF);
+    uint32_t pdpt_idx = (uint32_t)((virt >> 30) & 0x1FF);
+    uint32_t pd_idx   = (uint32_t)((virt >> 21) & 0x1FF);
+    uint32_t pt_idx   = (uint32_t)((virt >> 12) & 0x1FF);
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    cr3 = read_cr3();
+    pte_t *pml4 = pt_walk(cr3 & PTE_ADDR_MASK);
+    if (!(pml4[pml4_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    pte_t *pdpt = pt_walk(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & VMM_FLAG_PRESENT) || (pdpt[pdpt_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pd = pt_walk(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & VMM_FLAG_PRESENT) || (pd[pd_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pt = pt_walk(pd[pd_idx] & PTE_ADDR_MASK);
+    if (!(pt[pt_idx] & VMM_FLAG_PRESENT) ||
+        (pt[pt_idx] & PTE_ADDR_MASK) != expected_phys)
+        goto done;
+    pt[pt_idx] = pte_val;
+    vmm_flush_tlb(virt);
+    rc = 0;
+done:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return rc;
+}
+
+int vmm_cas_active_pte_exact(uintptr_t virt, uint64_t expected_pte, uint64_t new_pte)
+{
+    uint64_t cr3, rflags;
+    int rc = -1;
+    uint32_t pml4_idx = (uint32_t)((virt >> 39) & 0x1FF);
+    uint32_t pdpt_idx = (uint32_t)((virt >> 30) & 0x1FF);
+    uint32_t pd_idx   = (uint32_t)((virt >> 21) & 0x1FF);
+    uint32_t pt_idx   = (uint32_t)((virt >> 12) & 0x1FF);
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    cr3 = read_cr3();
+    pte_t *pml4 = pt_walk(cr3 & PTE_ADDR_MASK);
+    if (!(pml4[pml4_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    pte_t *pdpt = pt_walk(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & VMM_FLAG_PRESENT) || (pdpt[pdpt_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pd = pt_walk(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & VMM_FLAG_PRESENT) || (pd[pd_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pt = pt_walk(pd[pd_idx] & PTE_ADDR_MASK);
+    {
+        uint64_t expected = expected_pte;
+        if (!__atomic_compare_exchange_n(&pt[pt_idx], &expected, new_pte,
+                                         0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            goto done;
+    }
+    vmm_flush_tlb(virt);
+    rc = 0;
+done:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return rc;
+}
+
+int vmm_cas_active_pte_sw(uintptr_t virt, uint64_t expected_pte,
+                          uint64_t new_pte, uint64_t *actual_out)
+{
+    uint64_t cr3, rflags;
+    uint64_t observed = 0;
+    uint64_t sw_mask = ~(uint64_t)(VMM_FLAG_ACCESSED | VMM_FLAG_DIRTY);
+    int rc = -1;
+    uint32_t pml4_idx = (uint32_t)((virt >> 39) & 0x1FF);
+    uint32_t pdpt_idx = (uint32_t)((virt >> 30) & 0x1FF);
+    uint32_t pd_idx   = (uint32_t)((virt >> 21) & 0x1FF);
+    uint32_t pt_idx   = (uint32_t)((virt >> 12) & 0x1FF);
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    cr3 = read_cr3();
+    pte_t *pml4 = pt_walk(cr3 & PTE_ADDR_MASK);
+    if (!(pml4[pml4_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    pte_t *pdpt = pt_walk(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & VMM_FLAG_PRESENT) || (pdpt[pdpt_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pd = pt_walk(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & VMM_FLAG_PRESENT) || (pd[pd_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pt = pt_walk(pd[pd_idx] & PTE_ADDR_MASK);
+    observed = pt[pt_idx];
+    if ((observed & sw_mask) != (expected_pte & sw_mask))
+        goto done;
+    pt[pt_idx] = new_pte;
+    vmm_flush_tlb(virt);
+    rc = 0;
+done:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    if (rc != 0 && actual_out)
+        *actual_out = observed;
+    return rc;
+}
+
+void vmm_clear_active_accessed(uintptr_t virt, uintptr_t expected_phys)
+{
+    uint64_t cr3, rflags;
+    uint32_t pml4_idx = (uint32_t)((virt >> 39) & 0x1FF);
+    uint32_t pdpt_idx = (uint32_t)((virt >> 30) & 0x1FF);
+    uint32_t pd_idx   = (uint32_t)((virt >> 21) & 0x1FF);
+    uint32_t pt_idx   = (uint32_t)((virt >> 12) & 0x1FF);
+
+    expected_phys &= PTE_ADDR_MASK;
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    cr3 = read_cr3();
+    pte_t *pml4 = pt_walk(cr3 & PTE_ADDR_MASK);
+    if (!(pml4[pml4_idx] & VMM_FLAG_PRESENT))
+        goto done;
+    pte_t *pdpt = pt_walk(pml4[pml4_idx] & PTE_ADDR_MASK);
+    if (!(pdpt[pdpt_idx] & VMM_FLAG_PRESENT) || (pdpt[pdpt_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pd = pt_walk(pdpt[pdpt_idx] & PTE_ADDR_MASK);
+    if (!(pd[pd_idx] & VMM_FLAG_PRESENT) || (pd[pd_idx] & VMM_FLAG_HUGE))
+        goto done;
+    pte_t *pt = pt_walk(pd[pd_idx] & PTE_ADDR_MASK);
+    if (!(pt[pt_idx] & VMM_FLAG_PRESENT) ||
+        (pt[pt_idx] & PTE_ADDR_MASK) != expected_phys)
+        goto done;
+    __atomic_fetch_and(&pt[pt_idx], ~(uint64_t)VMM_FLAG_ACCESSED,
+                       __ATOMIC_SEQ_CST);
+    vmm_flush_tlb(virt);
+done:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+}
+
+static int vmm_is_canonical(uintptr_t addr)
+{
+    uint64_t top = (uint64_t)addr >> 47;
+    return (top == 0ULL || top == 0x1FFFFULL);
+}
+
+/* Lock-held alias verification: confirms that [hhdm_va, hhdm_va + len) (a
+ * direct-map or image-window alias) is actually mapped present in kernel_pml4
+ * and resolves to [expected_phys, expected_phys + len). Caller MUST already
+ * hold s_vmm_pt_lock. */
+static int vmm_hhdm_va_maps_phys_locked(uintptr_t hhdm_va,
+                                        uintptr_t expected_phys, size_t len)
+{
+    size_t done = 0;
+
+    if (!kernel_pml4)
+        return 0;
+
+    while (done < len) {
+        uintptr_t cur = hhdm_va + done;
+        uintptr_t want_phys = expected_phys + done;
+        uint64_t pml4i = pml4_index(cur);
+        uint64_t pdpti = pdpt_index(cur);
+        uint64_t pdi   = pd_index(cur);
+        uint64_t pti   = pt_index(cur);
+        pte_t *pdpt, *pd, *pt;
+        uintptr_t actual_phys;
+        size_t page_rem;
+        size_t chunk;
+
+        if (!(kernel_pml4[pml4i] & VMM_FLAG_PRESENT))
+            return 0;
+        pdpt = (pte_t *)mm_phys_to_hhdm(kernel_pml4[pml4i] & PTE_ADDR_MASK);
+        if (!(pdpt[pdpti] & VMM_FLAG_PRESENT))
+            return 0;
+        if (pdpt[pdpti] & VMM_FLAG_HUGE) {
+            uint64_t off = cur & 0x3FFFFFFFULL;
+            actual_phys = (pdpt[pdpti] & 0x000FFFFFC0000000ULL) + off;
+            page_rem = (size_t)(0x40000000ULL - off);
+        } else {
+            pd = (pte_t *)mm_phys_to_hhdm(pdpt[pdpti] & PTE_ADDR_MASK);
+            if (!(pd[pdi] & VMM_FLAG_PRESENT))
+                return 0;
+            if (pd[pdi] & VMM_FLAG_HUGE) {
+                uint64_t off = cur & 0x1FFFFFULL;
+                actual_phys = (pd[pdi] & 0x000FFFFFFFE00000ULL) + off;
+                page_rem = (size_t)(0x200000ULL - off);
+            } else {
+                pt = (pte_t *)mm_phys_to_hhdm(pd[pdi] & PTE_ADDR_MASK);
+                if (!(pt[pti] & VMM_FLAG_PRESENT))
+                    return 0;
+                uint64_t off = cur & 0xFFFULL;
+                actual_phys = (pt[pti] & PTE_ADDR_MASK) + off;
+                page_rem = (size_t)(VMM_PAGE_SIZE - off);
+            }
+        }
+        if (actual_phys != want_phys)
+            return 0;
+        chunk = len - done;
+        if (chunk > page_rem)
+            chunk = page_rem;
+        done += chunk;
+    }
+    return 1;
+}
+
+/* Physical base of the kernel image's linked range, cached once (constant
+ * after boot; 0 = not yet resolved). Resolved outside s_vmm_pt_lock. */
+static uintptr_t s_image_phys_base;
+
+int vmm_copy_active_nofault(uintptr_t va, void *dst, size_t len)
+{
+    extern char __kernel_start[], __kernel_end[];
+    uint8_t *out = (uint8_t *)dst;
+    size_t done = 0;
+    const uintptr_t img_va = (uintptr_t)__kernel_start;
+    const uintptr_t img_len = (uintptr_t)__kernel_end - img_va;
+    uintptr_t img_pbase = __atomic_load_n(&s_image_phys_base, __ATOMIC_RELAXED);
+
+    if (img_pbase == 0) {
+        img_pbase = vmm_get_physical(img_va);
+        if (img_pbase != 0)
+            __atomic_store_n(&s_image_phys_base, img_pbase, __ATOMIC_RELAXED);
+    }
+
+    if (len == 0)
+        return 0;
+    if (!dst || va + len < va)
+        return -1;
+    if (!vmm_is_canonical(va) || !vmm_is_canonical(va + len - 1) ||
+        (((uint64_t)va >> 63) != (((uint64_t)(va + len - 1)) >> 63)))
+        return -1;
+
+    while (done < len) {
+        uintptr_t cur = va + done;
+        uint64_t cr3 = (uint64_t)read_cr3();
+        pte_t *pml4, *pdpt, *pd, *pt;
+        uint64_t pml4i = pml4_index(cur);
+        uint64_t pdpti = pdpt_index(cur);
+        uint64_t pdi   = pd_index(cur);
+        uint64_t pti   = pt_index(cur);
+        uintptr_t phys = 0;
+        size_t page_rem = 0;
+        size_t chunk;
+        uint64_t rflags;
+
+        if ((cr3 & PTE_ADDR_MASK) == 0)
+            return -1;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        pml4 = (pte_t *)mm_phys_to_hhdm(cr3 & PTE_ADDR_MASK);
+        if (!(pml4[pml4i] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            return -1;
+        }
+        pdpt = (pte_t *)mm_phys_to_hhdm(pml4[pml4i] & PTE_ADDR_MASK);
+        if (!(pdpt[pdpti] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            return -1;
+        }
+        if (pdpt[pdpti] & VMM_FLAG_HUGE) {
+            uint64_t off = cur & 0x3FFFFFFFULL;
+            phys = (pdpt[pdpti] & 0x000FFFFFC0000000ULL) + off;
+            page_rem = (size_t)(0x40000000ULL - off);
+        } else {
+            pd = (pte_t *)mm_phys_to_hhdm(pdpt[pdpti] & PTE_ADDR_MASK);
+            if (!(pd[pdi] & VMM_FLAG_PRESENT)) {
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                return -1;
+            }
+            if (pd[pdi] & VMM_FLAG_HUGE) {
+                uint64_t off = cur & 0x1FFFFFULL;
+                phys = (pd[pdi] & 0x000FFFFFFFE00000ULL) + off;
+                page_rem = (size_t)(0x200000ULL - off);
+            } else {
+                pt = (pte_t *)mm_phys_to_hhdm(pd[pdi] & PTE_ADDR_MASK);
+                if (!(pt[pti] & VMM_FLAG_PRESENT)) {
+                    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                    return -1;
+                }
+                uint64_t off = cur & 0xFFFULL;
+                phys = (pt[pti] & PTE_ADDR_MASK) + off;
+                page_rem = (size_t)(VMM_PAGE_SIZE - off);
+            }
+        }
+
+        chunk = len - done;
+        if (chunk > page_rem)
+            chunk = page_rem;
+        if (chunk > VMM_PAGE_SIZE)
+            chunk = VMM_PAGE_SIZE;
+
+        {
+            /* Read through a kernel alias of the frame that the kernel tables
+             * map to exactly this physical range, never through `cur` itself.
+             * The direct map is the alias for RAM; the loader leaves the kernel
+             * image envelope out of it (W^X), so an image frame (kernel .data,
+             * .bss, the boot stack) is read through the image's own linked
+             * range [__kernel_start, __kernel_end) instead.
+             * Neither alias reaches MMIO: both cover RAM only. */
+            uintptr_t alias = 0;
+            if (mm_phys_extent_in_hhdm(phys, chunk) &&
+                vmm_hhdm_va_maps_phys_locked((uintptr_t)mm_phys_to_hhdm(phys), phys, chunk))
+                alias = (uintptr_t)mm_phys_to_hhdm(phys);
+            else if (img_pbase != 0 && phys >= img_pbase && chunk <= img_len &&
+                     phys - img_pbase <= img_len - chunk &&
+                     vmm_hhdm_va_maps_phys_locked(img_va + (phys - img_pbase), phys, chunk))
+                alias = img_va + (phys - img_pbase);
+            if (alias == 0) {
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                return -1;
+            }
+            const uint8_t *src = (const uint8_t *)alias;
+            size_t k;
+            for (k = 0; k < chunk; k++)
+                out[done + k] = src[k];
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        done += chunk;
+    }
+
+    return 0;
+}
+
+/* Walk the tables that map `virt` (vmm_root_of). Returns 1 and stores the translation in
+ * *phys_out when a mapping exists; returns 0 when the VA is not present.
+ *
+ * Presence and address are reported SEPARATELY because one return value cannot
+ * carry both: vmm_get_physical() answers 0 for "not mapped" AND for "mapped to
+ * physical frame 0". The guard-page teardown gate turns that answer into a
+ * decision to hand a frame back to the PMM, so it must not have to guess -- a
+ * present alias to frame 0 would otherwise read as absent and get silently
+ * overwritten with a direct-map one.
+ *
+ * *flags_out holds the leaf's flags, with WRITABLE only when every level above
+ * it allows the write too: what a store would find, not what the leaf says. */
+static int vmm_translate_locked(uintptr_t virt, uintptr_t *phys_out, uint64_t *flags_out,
+                                uint64_t *leaf_out)
+{
+    pte_t *pml4 = vmm_root_of(virt), *pdpt, *pd, *pt;
+    uint64_t pml4i, pdpti, pdi, pti;
+    uint64_t offset, rw;
+    int found = 0;
+
+    pml4i = pml4_index(virt);
+    pdpti = pdpt_index(virt);
+    pdi   = pd_index(virt);
+    pti   = pt_index(virt);
+    offset = virt & 0xFFF;
+
+    /* Walk PML4 -> PDPT */
+    pdpt = get_or_create_table(pml4, pml4i, 0, 0);
+    if (!pdpt)
+        goto out;
+    rw = ~VMM_FLAG_WRITABLE | pml4[pml4i];
+
+    /* Check for 1 GiB huge page at PDPT level */
+    if ((pdpt[pdpti] & VMM_FLAG_PRESENT) && (pdpt[pdpti] & VMM_FLAG_HUGE)) {
+        uintptr_t gib_base = pdpt[pdpti] & ~GIB_ALIGN_MASK & PTE_ADDR_MASK;
+        *phys_out = gib_base + (virt & GIB_ALIGN_MASK);
+        if (flags_out) *flags_out = pdpt[pdpti] & ~PTE_ADDR_MASK & rw;
+        if (leaf_out) *leaf_out = GIB_ALIGN_MASK + 1u;
+        found = 1;
+        goto out;
+    }
+
+    pd = get_or_create_table(pdpt, pdpti, 0, 0);
+    if (!pd)
+        goto out;
+    rw &= ~VMM_FLAG_WRITABLE | pdpt[pdpti];
+
+    /* Check for 2 MiB huge page at PD level */
+    if (pd[pdi] & VMM_FLAG_HUGE) {
+        uintptr_t huge_base;
+        if (!(pd[pdi] & VMM_FLAG_PRESENT))
+            goto out;
+        huge_base = pd[pdi] & PTE_ADDR_MASK;
+        *phys_out = huge_base + (virt & 0x1FFFFF);  /* offset within 2 MiB page */
+        if (flags_out) *flags_out = pd[pdi] & ~PTE_ADDR_MASK & rw;
+        if (leaf_out) *leaf_out = 0x200000u;
+        found = 1;
+        goto out;
+    }
+
+    pt = get_or_create_table(pd, pdi, 0, 0);
+    if (!pt || !(pt[pti] & VMM_FLAG_PRESENT))
+        goto out;
+
+    *phys_out = (pt[pti] & PTE_ADDR_MASK) + offset;
+    if (flags_out) *flags_out = pt[pti] & ~PTE_ADDR_MASK & rw & (~VMM_FLAG_WRITABLE | pd[pdi]);
+    if (leaf_out) *leaf_out = 0x1000u;
+    found = 1;
+
+out:
+    return found;
+}
+
+static int vmm_translate(uintptr_t virt, uintptr_t *phys_out, uint64_t *flags_out)
+{
+    uint64_t rflags;
+    int found;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    found = vmm_translate_locked(virt, phys_out, flags_out, (uint64_t *)0);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return found;
+}
+
+/* The bus address of [virt, virt + len) as this CPU maps it now, or
+ * MM_DMA_INVALID. Every byte must be mapped, and the whole span must sit on
+ * one physically contiguous run: a numeric window alone does not prove that
+ * (a removed alias, a guard page or a hole inside the span would pass an
+ * arithmetic check and send the device somewhere the CPU no longer maps).
+ * When the device writes the buffer (dev_writes), every leaf must also be
+ * writable: a device must not store where a CPU store would fault, such as
+ * the image's text and read-only data. One lock hold walks the span a leaf at
+ * a time, so a span inside one 2 MiB or 1 GiB leaf costs one walk.
+ *
+ * nonblocking takes the lock only if it is free and refuses otherwise. The
+ * panic path writes its crash dump through this walk with the faulting
+ * context possibly holding the lock on this CPU, so it must never spin. */
+static uint64_t vmm_dma_span_mode(uintptr_t virt, uint64_t len, int dev_writes, int nonblocking)
+{
+    uint64_t rflags = 0, first = MM_DMA_INVALID, off = 0;
+
+    if (len == 0u || len - 1u > ~(uint64_t)0 - (uint64_t)virt)
+        return MM_DMA_INVALID;
+    if (nonblocking) {
+        if (!spin_trylock(&s_vmm_pt_lock))
+            return MM_DMA_INVALID;
+    } else {
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    }
+    while (off < len) {
+        uintptr_t v = virt + (uintptr_t)off, phys = 0;
+        uint64_t leaf = 0, flags = 0, step;
+
+        if (!vmm_translate_locked(v, &phys, &flags, &leaf) ||
+            (dev_writes && !(flags & VMM_FLAG_WRITABLE)) ||
+            (off != 0u && phys != first + off)) {
+            first = MM_DMA_INVALID;
+            break;
+        }
+        if (off == 0u)
+            first = phys;
+        step = leaf - ((uint64_t)v & (leaf - 1u));
+        off = step > len - off ? len : off + step;
+    }
+    if (nonblocking)
+        spin_tryunlock(&s_vmm_pt_lock);
+    else
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return first;
+}
+
+uint64_t vmm_dma_span(uintptr_t virt, uint64_t len, int dev_writes)
+{
+    return vmm_dma_span_mode(virt, len, dev_writes, panic_in_progress());
+}
+
+#ifdef KERNEL_TESTS
+/* The panic-time walk with the page-table lock held by someone else: it must
+ * refuse at once, never spin. Returns that walk's answer. */
+
+uint64_t vmm_test_dma_span_lock_held(uintptr_t virt, uint64_t len)
+{
+    uint64_t rflags, got;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    got = vmm_dma_span_mode(virt, len, 0, 1);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return got;
+}
+#endif
+
+uintptr_t vmm_get_physical(uintptr_t virt)
+{
+    uintptr_t phys = 0;
+    return vmm_translate(virt, &phys, (uint64_t *)0) ? phys : 0;
+}
+
+int vmm_page_writable(uintptr_t virt)
+{
+    uintptr_t phys;
+    uint64_t flags;
+
+    return vmm_translate(virt, &phys, &flags) && (flags & VMM_FLAG_WRITABLE);
+}
+
+int vmm_hhdm_maps(uint64_t phys, uint64_t bytes)
+{
+    if (!mm_phys_extent_in_hhdm(phys, bytes))
+        return 0;
+    for (uint64_t at = phys & ~(uint64_t)0xFFF; at < phys + bytes; at += 0x1000) {
+        uintptr_t mapped = 0;
+
+        if (!vmm_translate((uintptr_t)(MM_HHDM_BASE + at), &mapped, (uint64_t *)0) || mapped != at)
+            return 0;
+    }
+    return 1;
+}
+
+/* --- Guard page tracking -------------------------------------------------- */
+
+/* Track guard page ranges so the page fault handler can identify them, and so
+ * vmm_uninstall_stack_guard() knows which VAs it must restore before their
+ * frames go back to the PMM. Guard pages are NOT boot-only: every task_create
+ * and every task_exec installs one, so the table is live-mutated at runtime.
+ * Capacity (VMM_MAX_GUARD_PAGES) and its TASK_MAX relation live in vmm.h.
+ *
+ * Registration is FAILABLE and transactional: the slot is reserved BEFORE the
+ * PTE is cleared. The reverse order is the defect this replaces -- a saturated
+ * table silently dropped the entry AFTER the install had already
+ * unmapped the page and returned success, uninstall then found no entry and
+ * skipped the remap, and the caller handed a still-unmapped frame back to the
+ * PMM; the next allocator writing through its direct-map address faulted in
+ * kernel mode. heap.c's heap-end guard already documents the fail-before-
+ * clearing contract this restores.
+ *
+ * SMP: guard_page_lock spans the WHOLE install/uninstall transaction -- the
+ * registry slot AND the page-table work -- not merely the table. Two CPUs
+ * installing guards on different frames inside the same unsplit 2 MiB region
+ * would otherwise each observe the huge PDE, build their own page table, and
+ * the later PDE publication would drop the earlier caller's cleared PTE: both
+ * calls return success, both entries stay registered, and one stack is silently
+ * unguarded with a page-table frame leaked. Doing the split and the clear under
+ * one lock removes that lost update BETWEEN GUARD INSTALLS. It does not make
+ * guard installs atomic against unrelated mappers -- the VMM has no global
+ * page-table lock (see the note in vmm_protect_range) -- which is tracked with
+ * the TLB-shootdown gap in 03-memory-concurrency/TODO-07-smp-phase2.
+ *
+ * vmm_guard_page_label() runs inside the #PF
+ * handler -- a panic-context path that must never BLOCK on a lock some faulting
+ * context might already hold (kernel-code-quality Gate 4) -- so it acquires the
+ * same lock with spin_trylock and simply reports no label if the acquire fails.
+ * Non-blocking gives both properties at once: no deadlock, and no torn read.
+ * An unlocked scan would have neither -- removal overwrites a slot's addr and
+ * label as two independent stores, so an unlocked reader can pair one entry's
+ * address with another's label and mislabel the crash it is there to explain.
+ * Exception vectors are 0x8E interrupt gates (idt.c), so IRQs are already off
+ * in the handler and the scan cannot be preempted into a same-CPU mutator. */
+struct guard_page_entry {
+    uintptr_t addr;
+    const char *label;
+    /* The 4 KiB leaf the install cleared (frame | flags), so release rewrites
+     * exactly that leaf. */
+    uint64_t leaf;
+};
+
+static struct guard_page_entry guard_pages[VMM_MAX_GUARD_PAGES];
+static uint32_t guard_page_count;
+static spinlock_t guard_page_lock = SPINLOCK_INIT;
+
+/* Reserve a slot for `page`. Returns it (valid while the lock is held), or
+ * NULL when the table is full. Caller holds guard_page_lock. */
+static struct guard_page_entry *guard_page_register_locked(uintptr_t page, const char *label)
+{
+    struct guard_page_entry *e;
+
+    if (guard_page_count >= VMM_MAX_GUARD_PAGES)
+        return (struct guard_page_entry *)0;
+    e = &guard_pages[guard_page_count++];
+    e->addr = page;
+    e->label = label;
+    e->leaf = 0;
+    return e;
+}
+
+/* Release the slot `e`. Caller holds guard_page_lock. */
+static void guard_page_release_locked(struct guard_page_entry *e)
+{
+    *e = guard_pages[--guard_page_count];   /* swap-remove */
+}
+
+/* The registry slot for `page`, or NULL. Caller holds guard_page_lock. */
+static struct guard_page_entry *guard_page_find_locked(uintptr_t page)
+{
+    uint32_t i;
+
+    for (i = 0; i < guard_page_count; i++) {
+        if (guard_pages[i].addr == page)
+            return &guard_pages[i];
+    }
+    return (struct guard_page_entry *)0;
+}
+
+uint32_t vmm_guard_pages_free(void)
+{
+    uint64_t irq_flags;
+    uint32_t n;
+
+    spin_lock_irqsave(&guard_page_lock, &irq_flags);
+    n = guard_page_count;
+    spin_unlock_irqrestore(&guard_page_lock, irq_flags);
+    return (n < VMM_MAX_GUARD_PAGES) ? (VMM_MAX_GUARD_PAGES - n) : 0;
+}
+
+/* Public form (vmm.h): name the guard a faulting address landed in, or NULL.
+ * Non-blocking, so it is callable from any fault context -- the #PF handler
+ * below, and the #DF abort path in idt.c, which is the ONLY report a downward
+ * kernel-stack overflow ever produces (crossing the guard faults while RSP can
+ * no longer take an exception frame, so #PF delivery escalates to #DF). */
+const char *vmm_guard_page_label(uintptr_t fault_addr)
+{
+    uintptr_t page = fault_addr & ~((uintptr_t)0xFFF);
+    const char *label = (const char *)0;
+    uint32_t i, n;
+
+    /* Non-blocking by construction -- see the block comment above (Gate 4).
+     * A failed acquire means a mutator holds the table right now; the fault is
+     * then reported with the generic PAGE_FAULT text rather than a label that
+     * might belong to a different guard. */
+    if (!spin_trylock(&guard_page_lock))
+        return (const char *)0;
+
+    n = guard_page_count;
+    for (i = 0; i < n; i++) {
+        if (guard_pages[i].addr == page) {
+            label = guard_pages[i].label;
+            break;
+        }
+    }
+    spin_tryunlock(&guard_page_lock);
+    return label;
+}
+
+int vmm_guard_installed(uintptr_t virt)
+{
+    return vmm_guard_page_label(virt) != NULL && vmm_get_physical(virt) == 0;
+}
+
+/* --- Page Fault Handler (ISR 14) ---
+ *
+ * ARCH: x86-64 -- CR2 and the #PF error code are AMD64-specific. Will move to
+ * arch/ with the HAL split.
+ *
+ * #PF error-code bits (Intel SDM Vol 3, "Page-Fault Error Code"). Named so the
+ * triage never tests a magic bit. */
+#define PF_EC_PRESENT   0x01u   /* P:  0 = not-present page, 1 = protection violation */
+#define PF_EC_WRITE     0x02u   /* W/R: 1 = write access, 0 = read */
+#define PF_EC_USER      0x04u   /* U/S: 1 = fault taken in ring 3 */
+#define PF_EC_RESERVED  0x08u   /* RSVD: reserved bit set in a paging structure */
+#define PF_EC_FETCH     0x10u   /* I/D: 1 = instruction fetch (requires NXE) */
+#define PF_EC_PROTKEY   0x20u   /* PK:  protection-key violation */
+#define PF_EC_SHADOW    0x40u   /* SS:  shadow-stack access (CET) */
+
+/* Per-CPU exception scratch. EXCEPTION_RECORD (152 B) + CONTEXT (1232 B) are
+ * far too large to build as locals on the arbitrary-depth kernel stack a ring-0
+ * #PF runs on: reserving them in the prologue could touch the guard page or
+ * corrupt an already-deep stack before panic_screen even runs, destroying the
+ * diagnostic path precisely during stack exhaustion. Each CPU owns one slot
+ * (only the faulting CPU touches it -- no lock), 16-byte aligned to satisfy the
+ * CONTEXT alignment ABI. `in_use` is a one-shot recursion guard: a nested #PF
+ * that arrives while a slot is being populated cannot reuse it, so it escalates
+ * straight to a terminal panic instead of scribbling over a live record.
+ *
+ * Aligned to a 64-byte cache line (not just the 16-byte CONTEXT ABI minimum) and
+ * padded so the per-element stride is a cache-line multiple: otherwise one CPU's
+ * trailing bytes and the next CPU's leading bytes would share a line and bounce
+ * between cores on simultaneous faults, defeating the per-CPU ownership. */
+#define PF_CACHELINE 64u
+struct pf_exc_scratch {
+    EXCEPTION_RECORD rec;
+    CONTEXT          ctx;
+    volatile uint32_t in_use;
+} __attribute__((aligned(PF_CACHELINE)));
+
+_Static_assert(sizeof(struct pf_exc_scratch) % PF_CACHELINE == 0,
+               "pf_exc_scratch stride must be a cache-line multiple (no false sharing)");
+
+static struct pf_exc_scratch pf_exc_scratch[MAX_CPUS] __attribute__((aligned(PF_CACHELINE)));
+
+/* Build a STATUS_ACCESS_VIOLATION EXCEPTION_RECORD + a CONTROL/INTEGER CONTEXT
+ * describing this fault. Pure (no logging, no locks, no allocation) so it is
+ * safe in fault context and directly unit-testable. context_from_frame does the
+ * full CONTEXT scrub itself (zeroes the struct, parks FltSave at architectural
+ * init state) after snapshotting the requested mask -- so we only seed
+ * ContextFlags with the groups a frame can satisfy and let it clear the rest;
+ * no separate pre-zero of the per-CPU scratch is needed. */
+void pf_build_access_violation(EXCEPTION_RECORD *rec, CONTEXT *ctx,
+                               const struct interrupt_frame *frame,
+                               uintptr_t fault_addr, uint64_t err_code)
+{
+    ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    context_from_frame(frame, ctx);
+
+    rec->ExceptionCode     = STATUS_ACCESS_VIOLATION;
+    rec->ExceptionFlags    = EXCEPTION_CONTINUABLE;   /* first-chance may resolve */
+    rec->ExceptionRecord   = (EXCEPTION_RECORD *)0;
+    rec->ExceptionAddress  = (void *)(uintptr_t)frame->rip;
+    rec->NumberParameters  = 2;
+    /* winnt.h contract: [0] = access type, [1] = faulting linear address. */
+    rec->ExceptionInformation[EXCEPTION_INFO_ACCESS_TYPE] =
+        (err_code & PF_EC_FETCH) ? EXCEPTION_ACCESS_EXECUTE :
+        (err_code & PF_EC_WRITE) ? EXCEPTION_ACCESS_WRITE   :
+                                   EXCEPTION_ACCESS_READ;
+    rec->ExceptionInformation[EXCEPTION_INFO_FAULT_ADDR] = (uint64_t)fault_addr;
+}
+
+int pf_hits_user_stack_guard(uintptr_t thread_stack, uintptr_t task_stack, uintptr_t fault_addr)
+{
+    /* A secondary thread's own stack, else the process's main stack: its guard
+     * is the one page right below it. */
+    uintptr_t stack = thread_stack >= VMM_PAGE_SIZE ? thread_stack : task_stack;
+    uintptr_t guard = stack >= VMM_PAGE_SIZE ? stack - VMM_PAGE_SIZE : 0;
+
+    return guard != 0 && fault_addr >= guard && fault_addr < stack;
+}
+
+static uint64_t page_fault_handler(struct interrupt_frame *frame)
+{
+    uintptr_t fault_addr = read_cr2();
+    uint64_t  err_code   = frame->err_code;
+    struct pf_exc_scratch *s;
+    uint32_t  cpu;
+
+    /* Fault-recoverable KERNEL read: __kstack_read_u64 (cpu_security.c) is the
+     * fault-safe primitive for kernel stack walking (RtlCaptureStackBackTrace /
+     * crash frame-chain walks). A #PF at its guarded load means the walker chased
+     * a corrupt/off-stack/guard-page RBP into an unmapped or read-protected KERNEL
+     * VA; redirect to the fixup so the walk stops gracefully instead of
+     * bugchecking. Matched by the EXACT faulting RIP (static exception table, no
+     * per-CPU state -> SMP/preempt-safe) and read direction only. Runs BEFORE the
+     * swap/mmap pager: legitimate kernel stack pages are always resident, so a
+     * kstack-read fault is never a demand-page/COW event -- letting it reach
+     * swap_handle_fault (which can allocate, log, and vfs_read) would enter
+     * blocking I/O from a possibly-DISPATCH_LEVEL/crash context. A real user
+     * demand/COW fault never executes at this RIP, so the pager still handles
+     * those below. */
+    {
+        extern char __kstack_read_fault[], __kstack_read_fixup[];
+        if (!(err_code & PF_EC_WRITE) &&
+            frame->rip == (uint64_t)(uintptr_t)__kstack_read_fault) {
+            frame->rip = (uint64_t)(uintptr_t)__kstack_read_fixup;
+            return (uint64_t)frame;  /* guarded kernel read reports fault: RAX path */
+        }
+    }
+
+    /* Fault-recoverable KERNEL byte read: __kread_u8 (cpu_security.c) is the
+     * panic path's guarded load for walking a caller-supplied C string whose
+     * pointer may itself be the corruption being reported -- serial.c's
+     * emergency writer and panic.c's evidence collector. Same reasoning as the
+     * kstack read above: matched by EXACT faulting RIP plus read direction, no
+     * per-CPU state, and redirected BEFORE the pager so a panic-context fault
+     * can never reach swap_handle_fault and its blocking I/O. Kept as a separate
+     * block rather than folded into the one above because each guarded load
+     * needs its own label pair. */
+    {
+        uint64_t kread_fixup;
+        if (kread_u8_fixup_lookup(frame->rip, (err_code & PF_EC_WRITE) != 0,
+                                  &kread_fixup)) {
+            frame->rip = kread_fixup;
+            return (uint64_t)frame;  /* guarded kernel byte read reports fault */
+        }
+    }
+
+    /* Fault-recoverable KERNEL string walk: __kstr_read_guarded (cpu_security.c)
+     * is the bounded form of the load above -- one protected loop instead of a
+     * call per byte, for the ~2,900 bytes the panic collector copies before its
+     * record is durable. Identical routing rules (exact faulting RIP, READ
+     * direction only, ahead of the pager) and its own label pair, because the
+     * handler matches one instruction. The loop's STORE is not covered: `dst` is
+     * kernel-owned by contract, so a write fault there is a real kernel bug and
+     * must stay terminal. */
+    {
+        uint64_t kstr_fixup;
+        if (kstr_read_fixup_lookup(frame->rip, (err_code & PF_EC_WRITE) != 0,
+                                   &kstr_fixup)) {
+            frame->rip = kstr_fixup;
+            return (uint64_t)frame;  /* guarded kernel string walk reports fault */
+        }
+    }
+
+    /* Pager chain runs FIRST: swap-in for evicted pages, then mmap demand-load
+     * and MAP_PRIVATE copy-on-write (a present-bit write fault -- must NOT be
+     * gated out by a not-present check). A guarded user copy to a swapped /
+     * demand / COW page is paged in here and the copy retried, not failed. Only
+     * faults the pager declines fall through. (Guard pages have no swap/mmap
+     * backing, so a genuine guard hit declines both and reaches the terminal
+     * guard check below unchanged.) */
+    if (swap_handle_fault(fault_addr, err_code)) {
+        return (uint64_t)frame;  /* page swapped in, retry instruction */
+    }
+    if (mmap_handle_fault(fault_addr, err_code)) {
+        return (uint64_t)frame;  /* page loaded / COW-resolved, retry instruction */
+    }
+    {
+        int pe_dz_rc = pe_handle_demand_zero_fault(fault_addr, err_code);
+        if (pe_dz_rc == PE_DZ_FAULT_HANDLED) {
+            /* pe_handle_demand_zero_fault() / pe_ensure_page_backed_pinned()
+             * already synced the active CR3 slot while holding the PE
+             * reservation pin. */
+            return (uint64_t)frame;  /* PE demand-zero page backed, retry instruction */
+        }
+        if (pe_dz_rc == PE_DZ_FAULT_OOM && (err_code & PF_EC_USER) != 0) {
+            /* Owned PE demand-zero page failed to back under OOM: record
+             * bounded WER telemetry and terminate via fault-safe exit (no
+             * synchronous serial klog inside IRQ-off #PF). */
+            WerpReportFault(STATUS_NO_MEMORY, fault_addr);
+            task_exit_from_fault(-12);  /* -ENOMEM */
+        }
+        if (pe_dz_rc == PE_DZ_FAULT_DENIED && (err_code & PF_EC_USER) != 0) {
+            /* Ring-3 protection violation (write to RO, fetch on NX, or
+             * PAGE_NOACCESS) on an owned PE page: record bounded WER
+             * telemetry and terminate via fault-safe exit. */
+            WerpReportFault(STATUS_ACCESS_VIOLATION, fault_addr);
+            task_exit_from_fault(-11);  /* -SIGSEGV / access violation */
+        }
+    }
+
+    /* Fault-recoverable user access: a guarded copy/write-touch primitive
+     * (__uaccess_* in cpu_security.c) faulting on its USER operand is turned
+     * into a graceful failure instead of a kernel bugcheck. Recognized by the
+     * EXACT faulting instruction RIP (a static exception table -- no per-CPU
+     * state, so inherently SMP/preempt-safe) AND the fault DIRECTION: the kernel
+     * heap lives at low identity-mapped VAs, so an operand address alone cannot
+     * say which operand faulted. A copy_from recovers only a READ fault (its
+     * user SOURCE); a copy_to recovers only a WRITE fault (its user DEST). A
+     * wrong-direction fault is the KERNEL operand and falls through to the
+     * guard/terminal path, so a kernel-buffer overflow into a guard page still
+     * bugchecks. Runs BEFORE vmm_guard_page_label so a user
+     * pointer that happens to hit a registered guard page
+     * fails the copy gracefully instead of panicking the kernel. */
+    if (fault_addr < MM_USER_END) {
+        /* The write-touch has one operand, the user's, so either direction is
+         * its fault: the locked instruction may be reported by its read half
+         * (QEMU TCG with one CPU runs it as a load, then a store). */
+        int is_write = (err_code & PF_EC_WRITE) != 0;
+        uint64_t rip = frame->rip;
+        extern char __uaccess_copy_from_fault[], __uaccess_copy_from_fixup[];
+        extern char __uaccess_copy_to_fault[], __uaccess_copy_to_fixup[];
+        extern char __uaccess_touch_fault[], __uaccess_touch_fixup[];
+        if (!is_write && rip == (uint64_t)(uintptr_t)__uaccess_copy_from_fault) {
+            frame->rip = (uint64_t)(uintptr_t)__uaccess_copy_from_fixup;
+            return (uint64_t)frame;  /* user source unreadable: RCX = bytes left */
+        }
+        if (is_write && rip == (uint64_t)(uintptr_t)__uaccess_copy_to_fault) {
+            frame->rip = (uint64_t)(uintptr_t)__uaccess_copy_to_fixup;
+            return (uint64_t)frame;  /* user dest unwritable: RCX = bytes left */
+        }
+        if (rip == (uint64_t)(uintptr_t)__uaccess_touch_fault) {
+            frame->rip = (uint64_t)(uintptr_t)__uaccess_touch_fixup;
+            return (uint64_t)frame;  /* write-probe reports not-writable */
+        }
+    }
+
+    /* Fault-recoverable guarded 64-bit write / CAS (__kwrite_u64, __kcmpxchg_u64
+     * in cpu_security.c): runs AFTER the pager (so COW/demand-zero pages resolve
+     * normally) and BEFORE vmm_guard_page_label (so a registered guard page
+     * passed as an output or setter cell returns a fault instead of panicking
+     * the kernel, even under guard-table lock contention). Matched by exact RIP
+     * (and, for the plain store, write direction) across user and kernel VAs. */
+    {
+        uint64_t kwrite_fixup;
+        if (kwrite_u64_fixup_lookup(frame->rip, (err_code & PF_EC_WRITE) != 0,
+                                    &kwrite_fixup)) {
+            frame->rip = kwrite_fixup;
+            return (uint64_t)frame;  /* guarded 64-bit write / CAS reports fault */
+        }
+    }
+
+    /* Guard pages -- intentional not-present pages (stack/heap/buffer overrun).
+     * Terminal with a specific label. Runs after the pager (guards have no
+     * swap/mmap backing) and after the uaccess fixup (a user-operand fault at a
+     * guard address is recovered above; a wrong-direction or kernel-operand
+     * guard fault reaches here and stays terminal). User-stack auto-grow hooks
+     * in ahead of this in a later section; today every remaining hit is fatal. */
+    if (!(err_code & PF_EC_USER)) {     /* a program touching one is its own fault alone */
+        const char *label = vmm_guard_page_label(fault_addr);
+        if (label) {
+            panic_screen(frame, err_code, label, "vmm.c", 0);
+            return (uint64_t)frame;  /* unreachable */
+        }
+    }
+
+    /* Triage the unresolved fault. Build the exception record in per-CPU scratch
+     * (never on this fault's kernel stack) under a one-shot recursion guard. */
+    cpu = smp_this_cpu()->cpu_id;
+    if (cpu >= MAX_CPUS || pf_exc_scratch[cpu].in_use) {
+        /* Bad CPU index (cannot happen post-boot) or a nested #PF while a record
+         * is mid-build: do not reuse the slot -- escalate straight to terminal. */
+        panic_screen(frame, err_code, "PAGE_FAULT (nested)", "vmm.c", 0);
+        return (uint64_t)frame;  /* unreachable */
+    }
+    s = &pf_exc_scratch[cpu];
+    s->in_use = 1;
+    pf_build_access_violation(&s->rec, &s->ctx, frame, fault_addr, err_code);
+    if ((err_code & PF_EC_USER) != 0) {
+        struct task *cur = task_current();
+        struct thread *th = thread_current();
+        if (cur && pf_hits_user_stack_guard(th ? th->user_stack_va : 0,
+                                            (uintptr_t)cur->user_stack_base, fault_addr)) {
+            s->rec.ExceptionCode = EXCEPTION_STACK_OVERFLOW;
+            s->rec.NumberParameters = 0;
+        }
+    }
+
+    {
+        KPROCESSOR_MODE mode = (err_code & PF_EC_USER) ? UserMode : KernelMode;
+        KI_EXCEPTION_DISPOSITION disp;
+
+        /* Both modes go through the master dispatcher; the mode arg selects the
+         * user (ring-3 delivery) vs kernel (KD notify -> kernel SEH -> bugcheck)
+         * flow. The dispatcher internally calls ki_raise_kernel_exception for a
+         * kernel fault, so the #PF handler never routes around it. The stub
+         * returns UNHANDLED until later sections land. */
+        disp = ki_dispatch_exception(&s->rec, &s->ctx, frame, mode, 1 /*first_chance*/);
+        if (disp == KI_EXCEPTION_HANDLED) {
+            s->in_use = 0;           /* resolved -- release the slot */
+            return (uint64_t)frame;  /* frame carries the resume state, IRET */
+        }
+
+        /* Nothing took a program's fault: the program ends, and nothing else. */
+        if (mode == UserMode) {
+            s->in_use = 0;
+            WerpReportFault((uint32_t)s->rec.ExceptionCode, fault_addr);
+            task_exit_from_fault(-11);  /* -SIGSEGV / access violation */
+        }
+
+        /* Unreachable: the dispatcher bugchecks a kernel fault itself. in_use
+         * stays set, so a fault during the panic meets the nested guard. */
+        panic_screen(frame, err_code, "PAGE_FAULT", "vmm.c", 0);
+        return (uint64_t)frame;  /* unreachable */
+    }
+}
+
+void vmm_register_page_fault_handler(void)
+{
+    idt_register_handler(14, page_fault_handler);
+}
+
+/* --- Per-process page tables -------------------------------------------- */
+
+/* A root of its own: the kernel's upper half, shared entry by entry and for
+ * ring 0 only, and an empty lower half. vmm_init() made every top-level entry
+ * the kernel uses, so a later kernel mapping shows up in every root. */
+uintptr_t vmm_create_user_pml4(void)
+{
+    uintptr_t root = pmm_alloc_frame();
+    pte_t *pml4;
+    uint32_t i;
+
+    if (!root)
+        return 0;
+    zero_page(root);
+    pml4 = pt_walk(root);
+    for (i = PT_ENTRIES / 2u; i < PT_ENTRIES; i++)
+        pml4[i] = kernel_pml4[i] & ~VMM_FLAG_USER;
+    return root;
+}
+
+int vmm_range_has_any_pte(uintptr_t start, uint64_t size, uintptr_t *first_va_out)
+{
+    const uint64_t pml4_span = 1ULL << 39;
+    const uint64_t pdpt_span = 1ULL << 30;
+    const uint64_t pd_span   = 1ULL << 21;
+    uint64_t cur, end;
+
+    if (!kernel_pml4 || size == 0)
+        return 0;
+    cur = (uint64_t)start & ~(uint64_t)0xFFFu;
+    end = (uint64_t)start + size;
+    if (end < (uint64_t)start)
+        return 1;
+    end = (end + 0xFFFu) & ~(uint64_t)0xFFFu;
+    if (end < cur)
+        return 1;
+
+    while (cur < end) {
+        uint64_t pml4i = pml4_index((uintptr_t)cur);
+        uint64_t pdpti = pdpt_index((uintptr_t)cur);
+        uint64_t pdi   = pd_index((uintptr_t)cur);
+        uint64_t rflags, next;
+        pte_t *pml4, *pdpt, *pd, *pt;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        pml4 = vmm_root_of((uintptr_t)cur);
+        if (!(pml4[pml4i] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = (cur & ~(pml4_span - 1ULL)) + pml4_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        pdpt = pt_walk(pml4[pml4i] & PTE_ADDR_MASK);
+        if (!(pdpt[pdpti] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = (cur & ~(pdpt_span - 1ULL)) + pdpt_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        if (pdpt[pdpti] & VMM_FLAG_HUGE) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            if (first_va_out) *first_va_out = (uintptr_t)cur;
+            return 1;
+        }
+        pd = pt_walk(pdpt[pdpti] & PTE_ADDR_MASK);
+        if (!(pd[pdi] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = (cur & ~(pd_span - 1ULL)) + pd_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        if (pd[pdi] & VMM_FLAG_HUGE) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            if (first_va_out) *first_va_out = (uintptr_t)cur;
+            return 1;
+        }
+        pt = pt_walk(pd[pdi] & PTE_ADDR_MASK);
+        {
+            uint64_t pti = pt_index((uintptr_t)cur);
+            uint64_t pt_end = (cur & ~(pd_span - 1ULL)) + pd_span;
+            uint64_t lim = (pt_end < end && pt_end > cur) ? pt_end : end;
+            while (cur < lim && pti < PT_ENTRIES) {
+                if (pt[pti] != 0) {
+                    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                    if (first_va_out) *first_va_out = (uintptr_t)cur;
+                    return 1;
+                }
+                pti++;
+                cur += VMM_PAGE_SIZE;
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    }
+    return 0;
+}
+
+uintptr_t vmm_user_free_below(uintptr_t root, uintptr_t low, uintptr_t high, uint64_t size)
+{
+    uintptr_t va = high, top = high;    /* [va, top) is free */
+
+    if (high > MM_USER_END)
+        return 0;
+    while (va > low && top - va < size) {
+        uintptr_t page = va - VMM_PAGE_SIZE, table = root & PTE_ADDR_MASK, floor;
+        uint32_t shift = 39;
+        uint64_t rflags;
+        pte_t e;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        for (;;) {
+            e = pt_walk(table)[(page >> shift) & 511u];
+            if (!(e & VMM_FLAG_PRESENT) || shift == 12 || (shift < 39 && (e & VMM_FLAG_HUGE)))
+                break;
+            table = (uintptr_t)(e & PTE_ADDR_MASK);
+            shift -= 9;
+        }
+        if (shift > 12) {
+            /* A huge page, or nothing for the entry's whole span. */
+            floor = page & ~((1ULL << shift) - 1u);
+            va = floor > low ? floor : low;
+            if (e & VMM_FLAG_PRESENT)
+                top = va;
+        } else {
+            floor = page & ~(uintptr_t)0x1FFFFF;
+            while (va > floor && va > low && top - va < size) {
+                va -= VMM_PAGE_SIZE;
+                if (pt_walk(table)[pt_index(va)] != 0)
+                    top = va;
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    }
+    return top - va >= size ? top - size : 0;
+}
+
+/* Leaves detached per lock hold by vmm_unmap_range_sparse. */
+#define VMM_SPARSE_UNMAP_BATCH 64u
+
+/* Invalidate, on this CPU, the `n` pages of the lower half whose numbers from
+ * `base` are in `at`: one CR3 reload for many. */
+static void user_pages_flush(uintptr_t base, const uint16_t *at, uint32_t n)
+{
+    uint32_t i;
+
+    if (n > TLB_SHOOTDOWN_FULL_FLUSH_PAGES) {
+        tlb_flush_local_all();
+        return;
+    }
+    for (i = 0; i < n; i++)
+        vmm_flush_tlb(base + (uintptr_t)at[i] * VMM_PAGE_SIZE);
+}
+
+void vmm_unmap_range_sparse(uintptr_t start, uint64_t size, int free_frames)
+{
+    const uint64_t pml4_span = 1ULL << 39;
+    const uint64_t pdpt_span = 1ULL << 30;
+    const uint64_t pd_span   = 1ULL << 21;
+    uint64_t cur, end;
+
+    if (!kernel_pml4 || size == 0)
+        return;
+    cur = (uint64_t)start & ~(uint64_t)0xFFFu;
+    end = (uint64_t)start + size;
+    if (end < (uint64_t)start)
+        return;
+    end = (end + 0xFFFu) & ~(uint64_t)0xFFFu;
+    if (end < cur)
+        return;
+
+    while (cur < end) {
+        uint64_t pml4i = pml4_index((uintptr_t)cur);
+        uint64_t pdpti = pdpt_index((uintptr_t)cur);
+        uint64_t pdi   = pd_index((uintptr_t)cur);
+        uint64_t rflags, next;
+        pte_t *pml4, *pdpt, *pd, *pt;
+        /* Leaves detached under this lock hold, released after it. */
+        pte_t batch[VMM_SPARSE_UNMAP_BATCH];
+        uint16_t at[VMM_SPARSE_UNMAP_BATCH];
+        uint32_t nb = 0, bi;
+        uint64_t pt_base = cur & ~(pd_span - 1ULL);
+        uint64_t pti_start, pti_end, bit_i;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        pml4 = vmm_root_of((uintptr_t)cur);
+        if (!(pml4[pml4i] & VMM_FLAG_PRESENT)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = (cur & ~(pml4_span - 1ULL)) + pml4_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        pdpt = pt_walk(pml4[pml4i] & PTE_ADDR_MASK);
+        if (!(pdpt[pdpti] & VMM_FLAG_PRESENT) || (pdpt[pdpti] & VMM_FLAG_HUGE)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = (cur & ~(pdpt_span - 1ULL)) + pdpt_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        pd = pt_walk(pdpt[pdpti] & PTE_ADDR_MASK);
+        if (!(pd[pdi] & VMM_FLAG_PRESENT) || (pd[pdi] & VMM_FLAG_HUGE)) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            next = pt_base + pd_span;
+            if (next <= cur) break;
+            cur = next;
+            continue;
+        }
+        pt = pt_walk(pd[pdi] & PTE_ADDR_MASK);
+        pti_start = pt_index((uintptr_t)cur);
+        {
+            uint64_t pt_end = pt_base + pd_span;
+            uint64_t lim = (pt_end < end && pt_end > cur) ? pt_end : end;
+            pti_end = pti_start + ((lim - cur) / VMM_PAGE_SIZE);
+            if (pti_end > PT_ENTRIES) pti_end = PT_ENTRIES;
+            /* Detach occupied leaves in this one walk, a bounded batch per
+             * lock hold. A kernel page is global, so it has an invalidation
+             * of its own. */
+            for (bit_i = pti_start; bit_i < pti_end && nb < VMM_SPARSE_UNMAP_BATCH; bit_i++) {
+                pte_t raw = pt[bit_i];
+                if (raw == 0)
+                    continue;
+                pt[bit_i] = 0;
+                if (cur >= MM_USER_END)
+                    vmm_flush_tlb((uintptr_t)(pt_base + bit_i * VMM_PAGE_SIZE));
+                at[nb] = (uint16_t)bit_i;
+                batch[nb++] = raw;
+            }
+            if (cur < MM_USER_END)
+                user_pages_flush((uintptr_t)pt_base, at, nb);
+            cur = (bit_i < pti_end) ? pt_base + bit_i * VMM_PAGE_SIZE : lim;
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+
+        /* Release what the leaves held, outside the lock. */
+        for (bi = 0; bi < nb; bi++) {
+            if (SWAP_IS_SWAPPED(batch[bi]))
+                swap_release_slot(SWAP_DECODE_PTE(batch[bi]));
+            else if (free_frames && (batch[bi] & PTE_ADDR_MASK))
+                pmm_free_frame((uintptr_t)(batch[bi] & PTE_ADDR_MASK));
+        }
+    }
+}
+
+/* --- Per-process user page mapping ---------------------------------------- */
+
+/* What a user leaf that is gone held, when it was the process's own. */
+static void user_leaf_drop(pte_t e)
+{
+    if (SWAP_IS_SWAPPED(e))
+        swap_release_slot(SWAP_DECODE_PTE(e));
+    else if ((e & VMM_FLAG_PAGE_OWNED) && (e & PTE_ADDR_MASK))
+        pmm_free_frame(e & PTE_ADDR_MASK);
+}
+
+/* Take `pages` leaves from `va` out of `root`, each table's in batches of one
+ * lock hold and one invalidation; `drop` also frees what the root owned. */
+static void user_leaves_take(uintptr_t root, uintptr_t va, uint64_t pages, int drop)
+{
+    while (pages) {
+        pte_t took[VMM_SPARSE_UNMAP_BATCH];
+        uint16_t at[VMM_SPARSE_UNMAP_BATCH];
+        uint64_t rflags, n = PT_ENTRIES - pt_index(va);
+        uint32_t i, nb = 0;
+        pte_t *leaf;
+
+        if (n > pages)
+            n = pages;
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        leaf = leaf_slot(pt_walk(root & PTE_ADDR_MASK), va, 0, 0);
+        if (leaf) {
+            if (n > VMM_SPARSE_UNMAP_BATCH)
+                n = VMM_SPARSE_UNMAP_BATCH;
+            for (i = 0; i < n; i++) {
+                if (leaf[i] == 0)
+                    continue;
+                at[nb] = (uint16_t)i;
+                took[nb++] = leaf[i];
+                leaf[i] = 0;
+            }
+            user_pages_flush(va, at, nb);
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        for (i = 0; drop && i < nb; i++)
+            user_leaf_drop(took[i]);
+        va += n * VMM_PAGE_SIZE;
+        pages -= n;
+    }
+}
+
+int vmm_map_user_range(uintptr_t root, uintptr_t va, uintptr_t phys, uint64_t pages, uint64_t bits)
+{
+    uint64_t done = 0;
+
+    va &= ~((uintptr_t)0xFFF);
+    phys &= PTE_ADDR_MASK;
+    if (va >= MM_USER_END || pages > (MM_USER_END - va) / VMM_PAGE_SIZE)
+        return -1;
+    if (!cpu_has(CPU_FEATURE_NX))
+        bits &= ~VMM_FLAG_NX;
+    while (done < pages) {
+        /* One page table's part under one hold. */
+        uintptr_t at = va + done * VMM_PAGE_SIZE;
+        uint64_t rflags, i = 0, n = PT_ENTRIES - pt_index(at);
+        pte_t *leaf;
+
+        if (n > pages - done)
+            n = pages - done;
+#ifdef KERNEL_TESTS
+        for (i = 0; i < n; i++)
+            if (vmm_map_fault_should_fire())
+                goto undo;
+#endif
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        leaf = leaf_slot(pt_walk(root & PTE_ADDR_MASK), at, 1, VMM_FLAG_USER);
+        /* A page already there, accessible or not, is the caller's to unmap;
+         * no CPU caches an absent one. */
+        for (i = 0; leaf && i < n && leaf[i] == 0; i++)
+            leaf[i] = (phys + (done + i) * VMM_PAGE_SIZE) | bits;
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        done += i;
+        if (i < n)
+            goto undo;
+    }
+    return 0;
+undo:
+    user_leaves_take(root, va, done, 0);
+    return -1;
+}
+
+int vmm_map_user_leaf(uintptr_t root, uintptr_t virt, uintptr_t phys, uint64_t bits)
+{
+    return vmm_map_user_range(root, virt, phys, 1, bits);
+}
+
+int vmm_map_user_page(uintptr_t cr3, uintptr_t virt, uintptr_t phys)
+{
+    zero_page(phys);
+    return vmm_map_user_leaf(cr3, virt, phys, VMM_USER_RW | VMM_FLAG_NX | VMM_FLAG_PAGE_OWNED);
+}
+
+int vmm_make_user_pd(uintptr_t root, uintptr_t virt)
+{
+    uint64_t rflags;
+    pte_t *t;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    t = get_or_create_table(pt_walk(root & PTE_ADDR_MASK), pml4_index(virt), 1, VMM_FLAG_USER);
+    if (t)
+        t = get_or_create_table(t, pdpt_index(virt), 1, VMM_FLAG_USER);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return t ? 0 : -1;
+}
+
+/* The page table of `va` under `root`, made if it is not there; NULL with no
+ * memory for it. The caller alone maps anything under `root`. */
+static pte_t *user_leaf_table(uintptr_t root, uintptr_t va)
+{
+    uint64_t rflags;
+    pte_t *leaf;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    leaf = leaf_slot(pt_walk(root & PTE_ADDR_MASK), va, 1, VMM_FLAG_USER);
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return leaf ? leaf - pt_index(va) : (pte_t *)0;
+}
+
+int vmm_fill_user_pages(uintptr_t root, uintptr_t va, uintptr_t end, uint64_t bits,
+                        void (*fill)(void *page, uint64_t index, void *arg), void *arg)
+{
+    uint64_t index = 0;
+    pte_t *t = (pte_t *)0;
+
+    if (end > MM_USER_END)
+        return -1;
+    if (!cpu_has(CPU_FEATURE_NX))
+        bits &= ~VMM_FLAG_NX;
+    for (; va < end; va += VMM_PAGE_SIZE, index++) {
+        uintptr_t frame;
+
+#ifdef KERNEL_TESTS
+        if (vmm_map_fault_should_fire())
+            return -1;
+#endif
+        if (!t || pt_index(va) == 0)
+            t = user_leaf_table(root, va);
+        if (!t || t[pt_index(va)] != 0)
+            return -1;
+        frame = pmm_alloc_frame();
+        if (!frame)
+            return -1;
+        if (fill)
+            fill(mm_phys_to_hhdm(frame), index, arg);
+        else
+            memset(mm_phys_to_hhdm(frame), 0, VMM_PAGE_SIZE);
+        t[pt_index(va)] = frame | bits | VMM_FLAG_PAGE_OWNED;
+    }
+    return 0;
+}
+
+/* Copy every private page under `table`, whose first address is `base`, into
+ * `dst`, which no CPU runs in yet, but not one in [skip, skip_end). */
+static int copy_owned(uintptr_t table, int level, uintptr_t base, uintptr_t dst,
+                      uintptr_t skip, uintptr_t skip_end)
+{
+    const pte_t *t = pt_walk(table);
+    pte_t *to = (pte_t *)0;     /* dst's page table for this one's addresses */
+    uint32_t i, n = level == 3 ? PT_ENTRIES / 2u : PT_ENTRIES;
+
+    for (i = 0; i < n; i++) {
+        uintptr_t va = base + ((uintptr_t)i << (12 + 9 * level)), frame;
+        pte_t e = __atomic_load_n(&t[i], __ATOMIC_RELAXED);
+
+        if (va >= skip && va + ((uintptr_t)1 << (12 + 9 * level)) <= skip_end)
+            continue;
+        if (level > 0) {
+            if ((e & VMM_FLAG_PRESENT) && !(e & VMM_FLAG_HUGE) &&
+                copy_owned(e & PTE_ADDR_MASK, level - 1, va, dst, skip, skip_end) != 0)
+                return -1;
+            continue;
+        }
+        if (SWAP_IS_SWAPPED(e))
+            return -1;      /* its content is not in memory */
+        if (!(e & VMM_FLAG_PAGE_OWNED))
+            continue;
+#ifdef KERNEL_TESTS
+        if (vmm_map_fault_should_fire())
+            return -1;
+#endif
+        if (!to)
+            to = user_leaf_table(dst, va);
+        if (!to || to[i] != 0)
+            return -1;      /* no memory, or a page is there already */
+        frame = pmm_alloc_frame();
+        if (!frame)
+            return -1;
+        memcpy(mm_phys_to_hhdm(frame), mm_phys_to_hhdm(e & PTE_ADDR_MASK), VMM_PAGE_SIZE);
+        to[i] = frame | (e & ~(PTE_ADDR_MASK | VMM_FLAG_ACCESSED | VMM_FLAG_DIRTY));
+    }
+    return 0;
+}
+
+int vmm_copy_user_pages(uintptr_t src, uintptr_t dst, uintptr_t skip, uintptr_t skip_end)
+{
+    int rc = copy_owned(src & PTE_ADDR_MASK, 3, 0, dst, skip, skip_end);
+    if (rc == 0 && !pe_root_clone_consistent(src, dst))
+        return -1;
+    return rc;
+}
+
+uint64_t vmm_query_pte_raw_in(uintptr_t pml4_phys, uintptr_t virt)
+{
+    const uint64_t index[4] = { pml4_index(virt), pdpt_index(virt), pd_index(virt), pt_index(virt) };
+    uintptr_t table = pml4_phys & PTE_ADDR_MASK;
+    uint64_t rflags;
+    pte_t e = 0;
+    int level;
+
+    if (!table)
+        return 0;
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    for (level = 0; level < 3; level++) {
+        e = pt_walk(table)[index[level]];
+        if (!(e & VMM_FLAG_PRESENT) || (e & VMM_FLAG_HUGE)) {
+            e = 0;
+            goto out;
+        }
+        table = (uintptr_t)(e & PTE_ADDR_MASK);
+    }
+    e = pt_walk(table)[index[3]];
+out:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return e;
+}
+
+uintptr_t vmm_scan_prot_match_in(uintptr_t pml4_phys, uintptr_t start,
+                                 uintptr_t end, uint64_t want_prot,
+                                 uint64_t absent_prot)
+{
+    uintptr_t va = start & ~((uintptr_t)0xFFF);
+    pte_t *root;
+
+    pml4_phys &= PTE_ADDR_MASK;
+    if (!pml4_phys || va >= end)
+        return va;
+    want_prot &= VMM_PROT_BITS;
+    absent_prot &= VMM_PROT_BITS;
+    root = (pte_t *)mm_phys_to_hhdm(pml4_phys);
+
+    while (va < end) {
+        uintptr_t chunk_end = end, stop;
+        uint64_t rflags;
+        pte_t *pt;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        pt = vmm_pt_for_va(root, va, 0, &chunk_end);
+        stop = (chunk_end < end && chunk_end > va) ? chunk_end : end;
+        if (!pt) {
+            spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+            if (absent_prot != want_prot)
+                return va;
+            va = stop;
+            continue;
+        }
+        for (; va < stop; va += VMM_PAGE_SIZE) {
+            pte_t e = pt[pt_index(va)];
+            uint64_t prot = (e != 0 && !SWAP_IS_SWAPPED(e))
+                            ? (e & VMM_PROT_BITS)
+                            : absent_prot;
+            if (prot != want_prot) {
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                return va;
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    }
+    return end;
+}
+
+uintptr_t vmm_next_used_in(uintptr_t pml4_phys, uintptr_t start, uintptr_t end)
+{
+    uintptr_t va = start & ~((uintptr_t)0xFFF);
+    pte_t *root;
+
+    pml4_phys &= PTE_ADDR_MASK;
+    if (!pml4_phys || va >= end)
+        return va < end ? end : va;
+    root = (pte_t *)mm_phys_to_hhdm(pml4_phys);
+    while (va < end) {
+        uintptr_t chunk_end = end, stop;
+        uint64_t rflags;
+        pte_t *pt;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        pt = vmm_pt_for_va(root, va, 0, &chunk_end);
+        stop = (chunk_end < end && chunk_end > va) ? chunk_end : end;
+        for (; pt && va < stop; va += VMM_PAGE_SIZE) {
+            if (pt[pt_index(va)] != 0) {
+                spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+                return va;
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+        va = stop;
+    }
+    return end;
+}
+
+int vmm_user_leaf(uintptr_t pml4_phys, uintptr_t virt, uintptr_t *phys, uint64_t *prot)
+{
+    const pte_t need = VMM_FLAG_PRESENT | VMM_FLAG_USER;
+    const uint64_t index[4] = { pml4_index(virt), pdpt_index(virt), pd_index(virt), pt_index(virt) };
+    uintptr_t table = pml4_phys;
+    uint64_t rflags;
+    pte_t e = 0;
+    int level, rc = 0;
+
+    spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+    for (level = 0; level < 4; level++) {
+        e = pt_walk(table)[index[level]];
+        if ((e & need) != need || (level < 3 && (e & VMM_FLAG_HUGE)))
+            goto out;
+        table = (uintptr_t)(e & PTE_ADDR_MASK);
+    }
+    *phys = table;
+    *prot = e & (VMM_FLAG_WRITABLE | VMM_FLAG_NX);
+    rc = 1;
+out:
+    spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    return rc;
+}
+
+int vmm_user_range_ok(uintptr_t pml4_phys, uintptr_t va, uint64_t len)
+{
+    uintptr_t end = va + len;
+    uint64_t rflags;
+    int ok = 1;
+
+    if (end < va || end > MM_USER_END)
+        return 0;
+    while (ok && va < end) {
+        uintptr_t table = pml4_phys & PTE_ADDR_MASK;
+        uint32_t shift = 39;
+        uint64_t user = VMM_FLAG_USER;
+        pte_t e;
+
+        spin_lock_irqsave(&s_vmm_pt_lock, &rflags);
+        for (;;) {
+            e = pt_walk(table)[(va >> shift) & 511u];
+            if (!(e & VMM_FLAG_PRESENT) || shift == 12 || (shift < 39 && (e & VMM_FLAG_HUGE)))
+                break;
+            user &= e;
+            table = (uintptr_t)(e & PTE_ADDR_MASK);
+            shift -= 9;
+        }
+        if (shift > 12) {
+            /* A huge page, or absent for the entry's whole span. */
+            ok = !(e & VMM_FLAG_PRESENT) || (e & user);
+            va = (va & ~((1ULL << shift) - 1u)) + (1ULL << shift);
+        } else {
+            uintptr_t stop = (va & ~0x1FFFFFULL) + 0x200000u;
+
+            /* The rest of this table under the one hold. */
+            for (; ok && va < stop && va < end; va = (va & ~0xFFFULL) + VMM_PAGE_SIZE) {
+                e = pt_walk(table)[(va >> 12) & 511u];
+                ok = !(e & VMM_FLAG_PRESENT) || (e & user);
+            }
+        }
+        spin_unlock_irqrestore(&s_vmm_pt_lock, rflags);
+    }
+    return ok;
+}
+
+int vmm_caller_range_ok(uintptr_t va, uint64_t len)
+{
+    return vmm_user_range_ok(read_cr3(), va, len);
+}
+
+void vmm_unmap_user_range(uintptr_t root, uintptr_t va, uint64_t pages)
+{
+    va &= ~((uintptr_t)0xFFF);
+    if (va >= MM_USER_END)
+        return;
+    if (pages > (MM_USER_END - va) / VMM_PAGE_SIZE)
+        pages = (MM_USER_END - va) / VMM_PAGE_SIZE;
+    user_leaves_take(root, va, pages, 1);
+}
+
+void vmm_unmap_user_page(uintptr_t cr3, uintptr_t virt)
+{
+    vmm_unmap_user_range(cr3, virt, 1);
+}
+
+/* Free a table of a root's lower half and everything under it. */
+static void free_low_table(uintptr_t table, int level)
+{
+    const pte_t *t = pt_walk(table);
+    uint32_t i, n = level == 3 ? PT_ENTRIES / 2u : PT_ENTRIES;
+
+    for (i = 0; i < n; i++) {
+        if (level == 0)
+            user_leaf_drop(t[i]);
+        else if ((t[i] & VMM_FLAG_PRESENT) && !(t[i] & VMM_FLAG_HUGE))
+            free_low_table(t[i] & PTE_ADDR_MASK, level - 1);
+    }
+    pmm_free_frame(table);
+}
+
+void vmm_destroy_user_pml4(uintptr_t pml4_phys)
+{
+    if (!pml4_phys)
+        return;
+    /* What the root's address names elsewhere goes first: its frame can be the
+     * next process's root. */
+    pe_root_gone(pml4_phys);
+    exec_root_gone(pml4_phys);
+    user_vm_root_gone(pml4_phys);
+    free_low_table(pml4_phys & PTE_ADDR_MASK, 3);
+}
+
+uintptr_t vmm_get_kernel_cr3(void)
+{
+    /* The PHYSICAL root, loaded raw into CR3 (task.c/smp.c). Derived from the
+     * HHDM walk pointer via the sanctioned inverse (section 9) rather than held
+     * as a second global: mm_hhdm_to_phys() undoes the direct-map offset that
+     * mm_phys_to_hhdm() applied in vmm_init, so this round-trips exactly. */
+    return mm_hhdm_to_phys(kernel_pml4);
+}
+
+/* --- MMIO mapping (UC -- Uncacheable) ------------------------------------ */
+
+/* Bump allocator for MMIO virtual addresses, in the kernel's MMIO window
+ * (memmap.h). One PML4 slot of it: vmm_init() creates that slot's table, so
+ * every address-space root made afterwards shares every device mapping. */
+#define MMIO_VA_BASE  MM_MMIO_BASE
+#define MMIO_VA_LIMIT MM_MMIO_LIVE_END
+
+_Static_assert((MMIO_VA_BASE & ((1ULL << 39) - 1ULL)) == 0 && MMIO_VA_LIMIT <= MM_MMIO_END,
+               "the device window is one whole PML4 slot of the MMIO window");
+
+static uintptr_t s_mmio_next_va = MMIO_VA_BASE;
+/* Serializes the bump allocator + PTE installation. MMIO maps happen from
+ * the BSP at boot AND from driver init that may run post-SMP / on APs
+ * (nvme.c, xhci.c, hot-plug), so concurrent callers must not race on
+ * s_mmio_next_va or hand out the same VA range. */
+static spinlock_t s_mmio_lock = SPINLOCK_INIT;
+
+/* UC flags: PCD=1 (bit 4) + PWT=1 (bit 3) = Strong Uncacheable */
+#define VMM_MMIO_UC  (VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | \
+                      VMM_FLAG_NOCACHE | VMM_FLAG_WRITETHROUGH | VMM_FLAG_NX)
+
+/* WC flags: PWT=1 (bit 3), PCD=0 -> PAT index 1 = Write-Combining.
+ * Requires PAT MSR entry 1 to be programmed as WC (boot_phase0). */
+#define VMM_MMIO_WC  (VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | \
+                      VMM_FLAG_WRITETHROUGH | VMM_FLAG_NX)
+
+/* The most one call maps: no device register block or framebuffer is larger, and
+ * a size computed from a bad BAR must not cost megabytes of page tables. */
+#define MMIO_MAP_MAX 0x40000000u   /* 1 GiB */
+
+uint64_t vmm_phys_limit(uint32_t bits)
+{
+    if (bits == 0)
+        bits = 36u;
+    return bits < 52u ? 1ULL << bits : 1ULL << 52;
+}
+
+/* Reserve a VA range from the MMIO bump allocator and install PTEs with the
+ * given cache flags. Overflow-safe page math (size is uint32, widened before
+ * the round-up so it cannot wrap), SMP-safe reservation, and full rollback if
+ * any page fails to map. A range is never handed out twice, even one that was
+ * rolled back: the window is 512 GiB, and reuse would need a shootdown. Returns
+ * the VA base or NULL on failure. */
+static void *mmio_map_range(uint64_t phys_base, uint32_t size, uint64_t flags)
+{
+    uintptr_t va_start;
+    uint64_t pages, i, j, irq_flags;
+
+    if (size == 0 || (phys_base & 0xFFF) != 0)
+        return (void *)0;
+
+    if (size > MMIO_MAP_MAX)
+        return (void *)0;
+
+    pages = ((uint64_t)size + VMM_PAGE_SIZE - 1) / VMM_PAGE_SIZE;
+
+    /* Reject a physical range that wraps or runs past the CPU's physical
+     * addresses: a reserved bit in an entry faults on the first access. pages * VMM_PAGE_SIZE is at most ~4 GiB
+     * (size is uint32), so it cannot overflow; phys_base near 2^64 still can.
+     * The VA side is bounds-checked under the lock below; this guards phys. */
+    {
+        uint64_t phys_end = phys_base + pages * VMM_PAGE_SIZE;
+
+        if (phys_end <= phys_base || phys_end > vmm_phys_limit(cpuid_get()->phys_addr_bits))
+            return (void *)0;
+    }
+
+    /* Reserve a unique VA range under the lock, then release BEFORE installing
+     * PTEs. The reserved range is exclusively ours, so the (potentially long,
+     * PT-frame-allocating) map loop and any rollback need no lock -- and we
+     * never hold IRQs off across O(pages) page-table work (framebuffer maps
+     * thousands of pages). vmm_map_page() page-table SMP-safety across adjacent
+     * ranges is a separate VMM-wide concern, not introduced here. */
+    spin_lock_irqsave(&s_mmio_lock, &irq_flags);
+    va_start = s_mmio_next_va;
+    if (va_start + pages * VMM_PAGE_SIZE > MMIO_VA_LIMIT) {
+        spin_unlock_irqrestore(&s_mmio_lock, irq_flags);
+        return (void *)0;  /* out of MMIO VA space */
+    }
+    s_mmio_next_va = va_start + pages * VMM_PAGE_SIZE;
+    spin_unlock_irqrestore(&s_mmio_lock, irq_flags);
+
+    for (i = 0; i < pages; i++) {
+        if (vmm_map_page(va_start + i * VMM_PAGE_SIZE,
+                          phys_base + i * VMM_PAGE_SIZE, flags) != 0) {
+            /* Roll back the pages already mapped this call. */
+            for (j = 0; j < i; j++)
+                vmm_unmap_page(va_start + j * VMM_PAGE_SIZE, 0);
+            return (void *)0;
+        }
+    }
+
+    return (void *)va_start;
+}
+
+void *vmm_map_mmio_uc(uint64_t phys_base, uint32_t size)
+{
+    return mmio_map_range(phys_base, size, VMM_MMIO_UC);
+}
+
+void *vmm_map_mmio_wc(uint64_t phys_base, uint32_t size)
+{
+    return mmio_map_range(phys_base, size, VMM_MMIO_WC);
+}
+
+void vmm_unmap_mmio(void *virt, uint32_t size)
+{
+    uintptr_t va = (uintptr_t)virt;
+    uint64_t pages, i;
+
+    if (!virt || size == 0)
+        return;
+
+    pages = ((uint64_t)size + VMM_PAGE_SIZE - 1) / VMM_PAGE_SIZE;
+    for (i = 0; i < pages; i++)
+        vmm_unmap_page(va + i * VMM_PAGE_SIZE, 0);
+}
+
+/* --- Physical memory the kernel reads outside the direct map --------------
+ *
+ * Firmware tables in reserved memory and the fixed low pages are not RAM the
+ * direct map holds. Once the identity map is gone they are read through
+ * page-granular mappings in the MMIO window, kept for the life of the boot:
+ * a table is looked up again and again, so an extent already mapped is
+ * returned as it is. */
+struct phys_view {
+    struct phys_view *next;
+    uint64_t  base;      /* page-aligned physical start */
+    uint64_t  bytes;     /* whole pages */
+    uintptr_t va;
+    uint64_t  writable;
+};
+
+/* Views by the hash of their first page; the records come from whole frames. */
+#define PHYS_VIEW_BUCKETS   64u
+#define PHYS_VIEWS_PER_FRAME ((uint32_t)(VMM_PAGE_SIZE / sizeof(struct phys_view)))
+
+static struct phys_view *s_phys_views[PHYS_VIEW_BUCKETS];
+static struct phys_view *s_phys_view_room;    /* records not handed out yet */
+static struct phys_view *s_phys_view_spare;   /* handed out and given back */
+static uint32_t s_phys_view_left;
+static spinlock_t s_phys_view_lock = SPINLOCK_INIT;
+
+static struct phys_view **phys_view_bucket(uint64_t base)
+{
+    return &s_phys_views[((base >> 12) * 0x9E3779B97F4A7C15ULL) >> 58];
+}
+
+static void *phys_view_find_locked(uint64_t base, uint64_t end, uint64_t writable)
+{
+    for (const struct phys_view *v = *phys_view_bucket(base); v; v = v->next) {
+        if (v->base == base && v->writable == writable && end <= base + v->bytes)
+            return (void *)v->va;
+    }
+    return (void *)0;
+}
+
+/* A record, or NULL when there is no memory for one. */
+static struct phys_view *phys_view_record(void)
+{
+    struct phys_view *v = (struct phys_view *)0;
+    uintptr_t frame = 0;
+    uint64_t rflags;
+
+    for (;;) {
+        spin_lock_irqsave(&s_phys_view_lock, &rflags);
+        if (s_phys_view_left == 0 && !s_phys_view_spare && frame) {
+            s_phys_view_room = (struct phys_view *)mm_phys_to_hhdm(frame);
+            s_phys_view_left = PHYS_VIEWS_PER_FRAME;
+            frame = 0;
+        }
+        if (s_phys_view_spare) {
+            v = s_phys_view_spare;
+            s_phys_view_spare = v->next;
+        } else if (s_phys_view_left != 0) {
+            v = s_phys_view_room++;
+            s_phys_view_left--;
+        }
+        spin_unlock_irqrestore(&s_phys_view_lock, rflags);
+        if (v || frame || !(frame = pmm_alloc_frame()))
+            break;
+    }
+    if (frame)
+        pmm_free_frame(frame);
+    return v;
+}
+
+static void *phys_view(uint64_t phys, uint64_t len, uint64_t writable)
+{
+    uint64_t base = phys & ~0xFFFULL, end, rflags;
+    struct phys_view *v;
+    void *va = (void *)0, *mine;
+
+    if (len == 0 || len > 0x10000000ULL || phys > ~0ULL - len - 0xFFFULL || !kernel_pml4)
+        return (void *)0;
+    end = (phys + len + 0xFFFULL) & ~0xFFFULL;
+
+    spin_lock_irqsave(&s_phys_view_lock, &rflags);
+    va = phys_view_find_locked(base, end, writable);
+    spin_unlock_irqrestore(&s_phys_view_lock, rflags);
+    if (va)
+        return (void *)((uintptr_t)va + (uintptr_t)(phys - base));
+
+    /* The record first, so that nothing is mapped that cannot be kept. */
+    v = phys_view_record();
+    if (!v)
+        return (void *)0;
+
+    /* Cacheable: the MTRRs give the page its real type, as they did through
+     * the identity map. Mapped outside the lock; of two CPUs asking for one
+     * extent at once, the second gives its mapping up. */
+    mine = mmio_map_range(base, (uint32_t)(end - base),
+                          VMM_FLAG_PRESENT | VMM_FLAG_NX | (writable ? VMM_FLAG_WRITABLE : 0u));
+    spin_lock_irqsave(&s_phys_view_lock, &rflags);
+    va = phys_view_find_locked(base, end, writable);
+    if (va || !mine) {
+        v->next = s_phys_view_spare;
+        s_phys_view_spare = v;
+    } else {
+        struct phys_view **head = phys_view_bucket(base);
+
+        v->next = *head;
+        v->base = base;
+        v->bytes = end - base;
+        v->va = (uintptr_t)mine;
+        v->writable = writable;
+        *head = v;
+        va = mine;
+    }
+    spin_unlock_irqrestore(&s_phys_view_lock, rflags);
+    if (mine && va != mine) {
+        vmm_unmap_mmio(mine, (uint32_t)(end - base));
+    }
+    return va ? (void *)((uintptr_t)va + (uintptr_t)(phys - base)) : (void *)0;
+}
+
+const void *vmm_phys_view_ro(uint64_t phys, uint64_t len)
+{
+    return phys_view(phys, len, 0);
+}
+
+void *vmm_phys_view_rw(uint64_t phys, uint64_t len)
+{
+    return phys_view(phys, len, 1);
+}
+
+/* 1 until vmm_retire_identity_map(): physical memory below 4 GiB is readable
+ * at its own address. Written once, on the BSP, before any other CPU runs. */
+static int s_identity_live = 1;
+
+int vmm_identity_live(void)
+{
+    return __atomic_load_n(&s_identity_live, __ATOMIC_ACQUIRE);
+}
+
+void *vmm_ram_ptr(uint64_t phys, uint64_t len)
+{
+    if (phys == 0 || len == 0 || phys + len < phys)
+        return (void *)0;
+    if (vmm_identity_live())
+        return phys + len <= MM_USER_LOW_IDENTITY_END ? (void *)(uintptr_t)phys : (void *)0;
+    return vmm_hhdm_maps(phys, len) ? mm_phys_to_hhdm(phys) : (void *)0;
+}
+
+void vmm_retire_identity_map(void)
+{
+    pte_t *pdpt, *pd;
+    uint32_t i, kept = 0;
+
+    /* The loader's 4 GiB identity map (four page directories below 1 GiB
+     * each) goes, whole. What stays is the one 2 MiB entry holding the user
+     * image window, with the tables above it: the kernel root's own view of it.
+     * A table a split put under a directory is left unlinked, not freed: the
+     * loader owns some of them and nothing records which. */
+    POST16(POST16_IDENTITY_RETIRE);
+    if (!(kernel_pml4[0] & VMM_FLAG_PRESENT))
+        boot_halt("identity map: PML4[0] is absent");
+    pdpt = pt_walk(kernel_pml4[0] & PTE_ADDR_MASK);
+    if (!(pdpt[0] & VMM_FLAG_PRESENT) || (pdpt[0] & VMM_FLAG_HUGE))
+        boot_halt("identity map: the first GiB has no page directory");
+    for (i = 1; i < (uint32_t)(MM_USER_LOW_IDENTITY_END >> 30); i++)
+        pdpt[i] = 0;
+    pd = pt_walk(pdpt[0] & PTE_ADDR_MASK);
+    for (i = 0; i < PT_ENTRIES; i++) {
+        if (i == USER_PD_INDEX)
+            kept = (pd[i] & VMM_FLAG_PRESENT) ? 1u : 0u;
+        else
+            pd[i] = 0;
+    }
+    vmm_flush_tlb_all();
+    __atomic_store_n(&s_identity_live, 0, __ATOMIC_RELEASE);
+    if (!kept)
+        boot_halt("identity map: the user image window is not mapped");
+    klog(LOG_INFO, "mm", "Identity map retired: the kernel runs from the upper half only");
+    POST16(POST16_IDENTITY_RETIRE_OK);
+}
+
+/* --- The firmware root -----------------------------------------------------
+ *
+ * UEFI runtime services run at the addresses SetVirtualAddressMap was given,
+ * which are physical. They get a root of their own: the kernel's upper half,
+ * shared entry by entry, and below it only the pages the firmware asked for. */
+uintptr_t vmm_fw_root_create(void)
+{
+    return vmm_create_user_pml4();
+}
+
+static pte_t *fw_root_leaf(uintptr_t root, uint64_t va, int create)
+{
+    return va < MM_USER_END ? leaf_slot(pt_walk(root), va, create, 0) : (pte_t *)0;
+}
+
+int vmm_fw_root_map(uintptr_t root, uint64_t phys, uint64_t pages, uint64_t flags)
+{
+    if (!cpu_has(CPU_FEATURE_NX))
+        flags &= ~VMM_FLAG_NX;
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t at = (phys & ~0xFFFULL) + i * VMM_PAGE_SIZE;
+        pte_t *leaf = fw_root_leaf(root, at, 1);
+
+        if (!leaf)
+            return -1;
+        *leaf = at | flags;
+    }
+    return 0;
+}
+
+int vmm_fw_root_restrict(uintptr_t root, uint64_t phys, uint64_t bytes, uint64_t set, uint64_t clear)
+{
+    uint64_t end = phys + bytes;
+
+    if (bytes == 0 || end < phys)
+        return -1;
+    if (!cpu_has(CPU_FEATURE_NX))
+        set &= ~VMM_FLAG_NX;
+    for (uint64_t at = phys & ~0xFFFULL; at < end; at += VMM_PAGE_SIZE) {
+        pte_t *leaf = fw_root_leaf(root, at, 0);
+
+        if (!leaf || !(*leaf & VMM_FLAG_PRESENT))
+            return -1;
+        *leaf = (*leaf | set) & ~clear;
+    }
+    return 0;
+}
+
+uint64_t vmm_fw_root_query(uintptr_t root, uint64_t va)
+{
+    const pte_t *leaf = fw_root_leaf(root, va, 0);
+
+    return leaf ? *leaf : 0;
+}
+
+void vmm_fw_root_destroy(uintptr_t root)
+{
+    if (root)
+        free_low_table(root, 3);
+}
+
+/* --- Split 2 MiB huge page into 4 KiB pages ----------------------------- */
+
+/* The frames a split takes its new tables from: the allocator, or `spare` (zero
+ * once taken) for a caller that may not allocate where it splits. */
+#define SPLIT_FRAMES_MAX 2u
+
+static uintptr_t split_frame(uintptr_t *spare)
+{
+    uint32_t i;
+
+    if (!spare)
+        return pmm_alloc_frame();
+    for (i = 0; i < SPLIT_FRAMES_MAX; i++) {
+        uintptr_t frame = spare[i];
+
+        spare[i] = 0;
+        if (frame)
+            return frame;
+    }
+    return 0;
+}
+
+/* How many frames splitting `virt` would take now. A split is never undone, so
+ * the answer only falls. */
+static uint32_t split_frames_needed(uintptr_t virt)
+{
+    pte_t e = kernel_pml4[pml4_index(virt)];
+
+    if (!(e & VMM_FLAG_PRESENT))
+        return 0;
+    e = pt_walk(e & PTE_ADDR_MASK)[pdpt_index(virt)];
+    if (!(e & VMM_FLAG_PRESENT))
+        return 0;
+    if (e & VMM_FLAG_HUGE)
+        return 2u;
+    e = pt_walk(e & PTE_ADDR_MASK)[pd_index(virt)];
+    return (e & VMM_FLAG_PRESENT) && (e & VMM_FLAG_HUGE) ? 1u : 0u;
+}
+
+static int split_huge_page(uintptr_t virt, uintptr_t *spare)
+{
+    pte_t *pdpt, *pd, *pt;
+    uint64_t pml4i, pdpti, pdi;
+    uintptr_t huge_phys;
+    uint64_t old_flags;
+    uintptr_t pt_frame;
+    uint32_t i;
+
+    virt &= ~((uintptr_t)0x1FFFFF);  /* align to 2 MiB boundary */
+
+    pml4i = pml4_index(virt);
+    pdpti = pdpt_index(virt);
+    pdi   = pd_index(virt);
+
+    pdpt = get_or_create_table(kernel_pml4, pml4i, 0, 0);
+    if (!pdpt) return -1;
+
+    /* If the PDPT entry is a 1 GiB huge page, split it into 512 x 2 MiB
+     * PD entries first, then fall through to the 2 MiB -> 4 KiB split. */
+    if ((pdpt[pdpti] & VMM_FLAG_PRESENT) && (pdpt[pdpti] & VMM_FLAG_HUGE)) {
+        uintptr_t gib_phys = pdpt[pdpti] & ~GIB_ALIGN_MASK & PTE_ADDR_MASK;
+        uint64_t gib_flags = pdpt[pdpti] & ~(PTE_ADDR_MASK | VMM_FLAG_HUGE);
+        uintptr_t pd_frame = split_frame(spare);
+        if (!pd_frame) return -1;
+
+        pte_t *new_pd = pt_walk(pd_frame);
+        uint32_t j;
+        for (j = 0; j < PT_ENTRIES; j++)
+            new_pd[j] = (gib_phys + ((uintptr_t)j << 21)) | gib_flags | VMM_FLAG_HUGE;
+
+        /* Replace the 1 GiB PDPTE with a PD pointer */
+        pdpt[pdpti] = pd_frame | VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE
+                     | (gib_flags & VMM_FLAG_USER);
+        vmm_flush_tlb_all();
+
+        klog(LOG_INFO, "mm", "Split 1 GiB page at 0x%x into 512 x 2 MiB entries",
+             (uint64_t)(gib_phys));
+    }
+
+    pd = get_or_create_table(pdpt, pdpti, 0, 0);
+    if (!pd) return -1;
+
+    /* Not a huge page -- already split or not present */
+    if (!(pd[pdi] & VMM_FLAG_HUGE))
+        return 0;  /* idempotent success */
+
+    huge_phys = pd[pdi] & PTE_ADDR_MASK;
+    old_flags = pd[pdi] & ~(PTE_ADDR_MASK | VMM_FLAG_HUGE);
+
+    /* Allocate a page table to replace the huge page */
+    pt_frame = split_frame(spare);
+    if (!pt_frame) return -1;
+
+    pt = pt_walk(pt_frame);
+
+    /* Fill 512 x 4 KiB PTEs preserving the same mapping + flags */
+    for (i = 0; i < PT_ENTRIES; i++)
+        pt[i] = (huge_phys + (uintptr_t)i * VMM_PAGE_SIZE) | old_flags;
+
+    /* Replace the huge page PDE with the new PT */
+    pd[pdi] = pt_frame | VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE;
+
+    /* Flush TLB for the entire 2 MiB range */
+    vmm_flush_tlb_all();
+
+    return 0;
+}
+
+int vmm_split_huge_page(uintptr_t virt)
+{
+    return split_huge_page(virt, (uintptr_t *)0);
+}
+
+#ifdef KERNEL_TESTS
+/* One-shot: the next restore of a guard's leaf acts as if rewriting it failed.
+ * It runs under guard_page_lock, above PASSIVE_LEVEL, where the vmm_map_page()
+ * injector never fires. */
+static const struct thread *s_stack_guard_restore_fail_next;   /* for this thread alone */
+
+static int stack_guard_restore_should_fail(void)
+{
+    const struct thread *armed = __atomic_load_n(&s_stack_guard_restore_fail_next, __ATOMIC_ACQUIRE);
+
+    if (!armed || armed != thread_current())
+        return 0;
+    __atomic_store_n(&s_stack_guard_restore_fail_next, (const struct thread *)0, __ATOMIC_RELEASE);
+    return 1;
+}
+
+int vmm_test_stack_guard_restore_fail_none(void)
+{
+    return __atomic_exchange_n(&s_stack_guard_restore_fail_next, (const struct thread *)0,
+                               __ATOMIC_ACQ_REL) != (const struct thread *)0;
+}
+
+void vmm_test_stack_guard_restore_fail_next(void)
+{
+    __atomic_store_n(&s_stack_guard_restore_fail_next, thread_current(), __ATOMIC_RELEASE);
+}
+#endif
+
+int vmm_install_stack_guard(uintptr_t va, uintptr_t frame, const char *label)
+{
+    uintptr_t page = va & ~((uintptr_t)0xFFF);
+    uintptr_t fpage = frame & ~((uintptr_t)0xFFF);
+    uintptr_t phys = 0;
+    uint64_t flags = 0;
+    uint64_t irq_flags;
+    struct guard_page_entry *e;
+    uintptr_t spare[SPLIT_FRAMES_MAX] = { 0 };
+    uint32_t need, i;
+    int rc = VMM_GUARD_OK;
+
+    /* The guard is the leaf at `va` ONLY: a stack or heap is used through this
+     * address and nothing else, so this is the leaf an overflow walks into.
+     * The split and the clear are one critical section against any other
+     * install, and the frames the split may need are found before it: a search
+     * of the PMM can be long, and interrupts are off inside. */
+    if (page) {
+        need = split_frames_needed(page);
+        for (i = 0; i < need; i++)
+            spare[i] = pmm_alloc_frame();
+    }
+    spin_lock_irqsave(&guard_page_lock, &irq_flags);
+    if (!page || !vmm_translate(page, &phys, &flags) || phys != fpage ||
+        !(flags & VMM_FLAG_PRESENT) || !(flags & VMM_FLAG_WRITABLE)) {
+        rc = VMM_GUARD_VA_UNSAFE;
+    } else if (!(e = guard_page_register_locked(page, label))) {
+        rc = VMM_GUARD_UNAVAILABLE;
+    } else if (split_huge_page(page, spare) != 0 ||
+               !vmm_translate(page, &phys, &flags) || phys != fpage) {
+        guard_page_release_locked(e);
+        rc = VMM_GUARD_UNAVAILABLE;
+    } else {
+        /* Record the 4 KiB leaf the split produced, then clear it. The round
+         * below flushes it here and everywhere else. */
+        e->leaf = (uint64_t)fpage | (flags & ~PTE_ADDR_MASK);
+        unmap_page(page, 0, 0);
+    }
+    spin_unlock_irqrestore(&guard_page_lock, irq_flags);
+    for (i = 0; i < SPLIT_FRAMES_MAX; i++)
+        if (spare[i])
+            pmm_free_frame(spare[i]);       /* another install split it first */
+
+    /* Coherent on every CPU before the stack is handed out: the direct map is
+     * built from huge pages, so another CPU that touched anything in this
+     * 2 MiB (or 1 GiB) region holds a translation that still covers the guard
+     * frame writable, and an overflow on that CPU would walk straight through.
+     * Outside the lock (tlb.h: no spinlock held). */
+    if (rc == VMM_GUARD_OK && tlb_shootdown(page, 1) != 0) {
+        int restored = 0;
+        int forced_fail = 0;
+
+#ifdef KERNEL_TESTS
+        forced_fail = stack_guard_restore_should_fail();
+#endif
+        spin_lock_irqsave(&guard_page_lock, &irq_flags);
+        e = guard_page_find_locked(page);
+        if (e && !forced_fail && vmm_map_page(page, fpage, e->leaf & ~PTE_ADDR_MASK) == 0 &&
+            vmm_translate(page, &phys, &flags) && phys == fpage &&
+            (flags & VMM_FLAG_WRITABLE)) {
+            guard_page_release_locked(e);
+            restored = 1;
+        }
+        spin_unlock_irqrestore(&guard_page_lock, irq_flags);
+        if (!restored) {
+            /* The leaf is still absent and the guard stays registered: the
+             * frame is not usable through the direct map, so the caller must
+             * keep the run out of the PMM, never free it. */
+            klog(LOG_ERROR, "mm", "stack guard: shootdown failed and %p could not be restored -- keeping frame %p (%s)",
+                 (void *)page, (void *)fpage, label);
+            return VMM_GUARD_KEPT;
+        }
+        rc = VMM_GUARD_UNAVAILABLE;
+    }
+
+    if (rc == VMM_GUARD_VA_UNSAFE)
+        klog(LOG_ERROR, "mm", "stack guard: %p does not map frame %p writable -- refusing (%s)",
+             (void *)page, (void *)fpage, label);
+    else if (rc != VMM_GUARD_OK)
+        klog(LOG_WARN, "mm", "stack guard: table full, split or shootdown failed at %p (%s)",
+             (void *)page, label);
+    return rc;
+}
+
+int vmm_uninstall_stack_guard(uintptr_t va, uintptr_t frame)
+{
+    uintptr_t page = va & ~((uintptr_t)0xFFF);
+    uintptr_t fpage = frame & ~((uintptr_t)0xFFF);
+    uintptr_t phys = 0;
+    uint64_t flags = 0;
+    uint64_t irq_flags;
+    struct guard_page_entry *e;
+    int forced_fail = 0;
+    int rc = -1;
+
+    /* Rewrite exactly the leaf install cleared, from the record install kept,
+     * and confirm it reads back before the registration goes: the registration
+     * is the only record that this VA is ours to restore, so a failed restore
+     * keeps it and the caller keeps the frames. Widening a not-present leaf
+     * needs no shootdown (tlb.h). */
+    spin_lock_irqsave(&guard_page_lock, &irq_flags);
+    e = page ? guard_page_find_locked(page) : (struct guard_page_entry *)0;
+    if (e && e->leaf && (e->leaf & PTE_ADDR_MASK) == (uint64_t)fpage) {
+        rc = VMM_GUARD_KEPT;
+#ifdef KERNEL_TESTS
+        forced_fail = stack_guard_restore_should_fail();
+#endif
+    }
+    if (rc == VMM_GUARD_KEPT && !forced_fail && !vmm_translate(page, &phys, &flags) &&
+        vmm_map_page(page, fpage, e->leaf & ~PTE_ADDR_MASK) == 0 &&
+        vmm_translate(page, &phys, &flags) && phys == fpage &&
+        (flags & VMM_FLAG_PRESENT) && (flags & VMM_FLAG_WRITABLE)) {
+        guard_page_release_locked(e);
+        rc = 0;
+    }
+    spin_unlock_irqrestore(&guard_page_lock, irq_flags);
+
+    if (rc != 0)
+        klog(LOG_ERROR, "mm", "stack guard: %p (frame %p) not restored -- keeping its frames",
+             (void *)page, (void *)fpage);
+    return rc;
+}
+
+/* --- Initialization --- */
+
+boot_result_t vmm_init(void)
+{
+    /* Take over the PML4 the UEFI bootloader built and loaded into CR3
+     * (setup_page_tables() in src/boot/uefi/bootx64.c). It is adopted, never
+     * rebuilt, so that table is the kernel's page table for the life of the
+     * system.
+     *
+     * The root splits into its two roles here (section 9 walker conversion):
+     * the PHYSICAL value is what stays in CR3; the WALK pointer is that value
+     * translated through the section-2 HHDM direct map, which the bootloader
+     * installed before jumping to the kernel, so it is live at this point. Every
+     * page-table deref past this line goes through the walk pointer, so the
+     * walkers keep working once vmm_retire_identity_map() has run.
+     * This is the cutover point -- a bad HHDM root faults on the first deref
+     * (apply_nx_policy / first map) with POST16_HHDM_WALK as the last code. */
+    POST16(POST16_HHDM_WALK);
+    uintptr_t root_phys = read_cr3() & PTE_ADDR_MASK;
+    /* Do NOT use pt_walk() here: this is the earliest walk-pointer install and
+     * a NULL translation must degrade to BOOT_FATAL, not a bugcheck. */
+    kernel_pml4 = (pte_t *)mm_phys_to_hhdm(root_phys);
+    if (!kernel_pml4) {
+        klog(LOG_FATAL, "mm", "VMM init: kernel root phys %p has no HHDM alias",
+             (uint64_t)root_phys);
+        return BOOT_FATAL;
+    }
+    POST16(POST16_HHDM_WALK_OK);
+
+    /* The device window's table, before any other root copies the upper half. */
+    if (!get_or_create_table(kernel_pml4, pml4_index(MMIO_VA_BASE), 1, 0)) {
+        klog(LOG_FATAL, "mm", "VMM init: no memory for the MMIO window");
+        return BOOT_FATAL;
+    }
+
+    /* Register the page fault handler (ISR 14). NOTE: idt_init() in boot
+     * phase 1 zeroes handlers[] AFTER this phase-0 call, so this registration
+     * is erased; boot_phase1 calls vmm_register_page_fault_handler() again to
+     * make it effective. The phase-0 call is kept so the handler is present if
+     * a #PF somehow fires between VMM bring-up and idt_init(). */
+    vmm_register_page_fault_handler();
+
+    klog(LOG_INFO, "mm", "VMM initialized (PML4 phys %p, walk %p, page fault handler registered)",
+           (uint64_t)root_phys, (uint64_t)(uintptr_t)kernel_pml4);
+
+    return BOOT_OK;
+}
+
+/* ---- NX policy: mark all non-text pages as non-executable --------------- */
+
+/* Linker symbols for kernel text boundaries */
+extern char __text_start[];
+extern char __text_end[];
+extern char __kernel_start[];
+extern char __kernel_end[];
+
+void vmm_apply_nx_policy(void)
+{
+    uint64_t pml4i, pdpti, pdi;
+    uintptr_t text_start, text_end;
+    uint32_t nx_count = 0;
+
+    if (!cpu_has(CPU_FEATURE_NX))
+        return;
+
+    text_start = (uintptr_t)__text_start;
+    text_end   = (uintptr_t)__text_end;
+
+    /* Only apply NX to the kernel's own image, at its link addresses in the
+     * -2 GiB window (the higher-half relocation): the loader already maps it per
+     * segment with NX on everything but .text, and this pass is the kernel's
+     * own enforcement of the same rule. Firmware regions, MMIO, UEFI runtime
+     * and the direct map are left alone. */
+    uintptr_t kernel_base = (uintptr_t)__kernel_start;
+    uintptr_t kernel_top = (uintptr_t)__kernel_end;
+
+    /* Walk all PML4 entries (only first few are populated by boot) */
+    for (pml4i = 0; pml4i < 512; pml4i++) {
+        pte_t pml4e = kernel_pml4[pml4i];
+        pte_t *pdpt;
+
+        if (!(pml4e & VMM_FLAG_PRESENT))
+            continue;
+
+        pdpt = pt_walk(pml4e & PTE_ADDR_MASK);
+
+        for (pdpti = 0; pdpti < 512; pdpti++) {
+            pte_t pdpte = pdpt[pdpti];
+            pte_t *pd;
+
+            if (!(pdpte & VMM_FLAG_PRESENT))
+                continue;
+
+            /* 1 GiB huge page -- skip (too coarse for NX policy) */
+            if (pdpte & VMM_FLAG_HUGE)
+                continue;
+
+            pd = pt_walk(pdpte & PTE_ADDR_MASK);
+
+            for (pdi = 0; pdi < 512; pdi++) {
+                pte_t pde = pd[pdi];
+                uintptr_t page_base, page_end_addr;
+
+                if (!(pde & VMM_FLAG_PRESENT))
+                    continue;
+
+                /* 2 MiB huge page -- the common case for boot mappings */
+                if (pde & VMM_FLAG_HUGE) {
+                    page_base     = mm_canonical_from_indices(pml4i, pdpti, pdi, 0);
+                    page_end_addr = page_base + (1UL << 21);
+
+                    /* Only NX pages within the kernel's own range */
+                    if (page_base < kernel_base || page_end_addr > kernel_top)
+                        continue;
+
+                    /* If this 2 MiB page overlaps the text section, split it
+                     * into 4 KiB pages so we can apply NX per-page -- only the
+                     * exact pages covering .text stay executable. Without this,
+                     * adjacent rodata/data/BSS in the same huge page would be
+                     * left executable (Gate 11/13: spec compliance). */
+                    if (page_base < text_end && page_end_addr > text_start) {
+                        if (vmm_split_huge_page(page_base) == 0) {
+                            /* Re-read PDE -- it's now a PT pointer, not huge.
+                             * Fall through to the 4 KiB walk below. */
+                            pde = pd[pdi];
+                        } else {
+                            /* Split failed: this 2 MiB page overlaps .text and
+                             * could not be broken into 4 KiB pages, so the
+                             * non-text kernel data sharing it would stay
+                             * executable. NX is a REQUIRED guarantee
+                             * (cpu_enable_nx bug-checks when the CPU lacks NX),
+                             * and cpu_verify_hardening only reads EFER.NXE -- it
+                             * would log "NX enabled" while data stayed
+                             * executable. This runs in boot_phase0 with nearly
+                             * all RAM free, so a single-frame split failure means
+                             * the PMM is broken: halt rather than ship a false
+                             * NX-pass with W+X kernel data. */
+                            /* LOG_ERROR (not LOG_FATAL): klog(LOG_FATAL)
+                             * halts in its own bare for(;;) loop and never
+                             * returns, which would make boot_halt below
+                             * unreachable and skip the styled halt screen +
+                             * POST16_BOOT_FAILED + subsystem dump. Log the
+                             * detail, then let boot_halt own the halt. */
+                            klog(LOG_ERROR, "mm",
+                                 "NX policy: huge-page split failed at 0x%x "
+                                 "(.text overlap) -- kernel data would stay "
+                                 "executable", (uint64_t)page_base);
+                            boot_halt("NX policy: cannot enforce NX on kernel data");
+                        }
+                    } else {
+                        /* Entire huge page is non-text kernel data -- NX it */
+                        pd[pdi] |= VMM_FLAG_NX;
+                        nx_count++;
+                        continue;
+                    }
+                }
+
+                /* 4 KiB page table -- walk PT entries */
+                {
+                    pte_t *pt = pt_walk(pde & PTE_ADDR_MASK);
+                    uint32_t pti;
+                    for (pti = 0; pti < 512; pti++) {
+                        pte_t pte = pt[pti];
+                        uintptr_t va;
+                        if (!(pte & VMM_FLAG_PRESENT))
+                            continue;
+                        va = mm_canonical_from_indices(pml4i, pdpti, pdi, pti);
+                        if (va < kernel_base || va >= kernel_top)
+                            continue;  /* outside kernel range */
+                        if (va >= text_start && va < text_end)
+                            continue;  /* text -- must execute */
+                        pt[pti] |= VMM_FLAG_NX;
+                        nx_count++;
+                    }
+                }
+            }
+        }
+    }
+
+    vmm_flush_tlb_all();
+    klog(LOG_INFO, "mm", "NX policy applied: %u pages marked non-executable (text: 0x%x-0x%x)",
+         (uint64_t)nx_count, (uint64_t)text_start, (uint64_t)text_end);
+}

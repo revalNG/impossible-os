@@ -1,0 +1,770 @@
+/* SPDX-License-Identifier: MIT */
+/* Unit tests for the interrupt/timer architecture (TODO-11).
+ *
+ * All tests are pure-helper / error-path calls -- no live boot
+ * infrastructure, no live IRQ registration on real GSIs (a dummy handler
+ * on a live line would either steal device interrupts or trip the
+ * all-IRQ_NONE storm quarantine). Validation rules, vector translation,
+ * MADT consolidated info, and timer state are read-only oracles here. */
+
+#include "kernel/types.h"
+#include "kernel/test/test.h"
+#include "kernel/acpi.h"
+#include "kernel/irq.h"
+#include "kernel/smp.h"
+#include "kernel/timer.h"
+#include "kernel/sched/spinlock.h"
+#include "kernel/boot_timing.h"
+#include "kernel/drivers/pic.h"
+#include "kernel/drivers/lapic.h"
+#include "kernel/drivers/hpet.h"
+#include "kernel/drivers/ioapic.h"
+#include "kernel/vectors.h"
+#include "kernel/time/mono_clock.h"
+#include "kernel/drivers/pit.h"
+
+/* ---- MADT consolidated info (S1) ---------------------------------------- */
+
+static void test_madt_info_populated(void)
+{
+    const struct acpi_madt_info *mi = acpi_madt_info();
+    TEST_ASSERT(mi != (const struct acpi_madt_info *)0,
+                "acpi_madt_info() returns non-NULL");
+    TEST_ASSERT(mi->cpu_count >= 1, "consolidated cpu_count >= 1");
+    TEST_ASSERT(mi->lapic_base != 0, "consolidated lapic_base nonzero");
+}
+
+static void test_madt_info_matches_legacy(void)
+{
+    const struct acpi_madt_info *mi = acpi_madt_info();
+    uint32_t i;
+    TEST_ASSERT_EQ(mi->cpu_count, acpi_get_cpu_count(),
+                   "consolidated cpu_count == acpi_get_cpu_count()");
+    TEST_ASSERT_EQ((uint64_t)mi->lapic_base,
+                   (uint64_t)acpi_get_lapic_base(),
+                   "consolidated lapic_base == acpi_get_lapic_base()");
+    TEST_ASSERT_EQ((uint64_t)(mi->flags & 1u),
+                   (uint64_t)acpi_pcat_compat(),
+                   "consolidated PCAT bit == acpi_pcat_compat()");
+    TEST_ASSERT_EQ((uint64_t)mi->ioapic_base,
+                   (uint64_t)acpi_get_ioapic_base(),
+                   "consolidated ioapic_base == acpi_get_ioapic_base()");
+    TEST_ASSERT_EQ(mi->override_count, acpi_get_override_count(),
+                   "consolidated override_count matches legacy");
+    for (i = 0; i < mi->override_count && i < 24; i++) {
+        const struct madt_int_override *ovr = acpi_get_override(i);
+        TEST_ASSERT(ovr != (const struct madt_int_override *)0,
+                    "legacy override entry exists");
+        if (!ovr) break;
+        TEST_ASSERT_EQ((uint64_t)mi->overrides[i].bus_irq,
+                       (uint64_t)ovr->source, "override bus_irq mirrors");
+        TEST_ASSERT_EQ((uint64_t)mi->overrides[i].gsi,
+                       (uint64_t)ovr->gsi, "override gsi mirrors");
+        TEST_ASSERT_EQ((uint64_t)mi->overrides[i].flags,
+                       (uint64_t)ovr->flags, "override flags mirror");
+    }
+}
+
+static void test_pcat_compat_is_boolean(void)
+{
+    uint8_t v = acpi_pcat_compat();
+    TEST_ASSERT(v == 0 || v == 1, "acpi_pcat_compat() returns 0 or 1");
+}
+
+/* ---- ISA vector translation (S4) ----------------------------------------- */
+
+static void test_isa_irq_to_vector_mapping(void)
+{
+    TEST_ASSERT_EQ(isa_irq_to_vector(0),  PIC1_OFFSET,     "IRQ0 -> 0x20");
+    TEST_ASSERT_EQ(isa_irq_to_vector(7),  PIC1_OFFSET + 7, "IRQ7 -> 0x27");
+    TEST_ASSERT_EQ(isa_irq_to_vector(8),  PIC2_OFFSET,     "IRQ8 -> 0x70");
+    TEST_ASSERT_EQ(isa_irq_to_vector(9),  PIC2_OFFSET + 1,
+                   "IRQ9 (typical ACPI SCI) -> 0x71, NOT 0x29");
+    TEST_ASSERT_EQ(isa_irq_to_vector(15), PIC2_OFFSET + 7, "IRQ15 -> 0x77");
+    TEST_ASSERT_EQ(isa_irq_to_vector(16), 0, "IRQ16 -> 0 (invalid)");
+    TEST_ASSERT_EQ(isa_irq_to_vector(0xFF), 0, "IRQ 0xFF -> 0 (invalid)");
+}
+
+static void test_vector_to_isa_mapping(void)
+{
+    TEST_ASSERT_EQ(irq_vector_to_isa(PIC1_OFFSET),     0,  "0x20 -> IRQ0");
+    TEST_ASSERT_EQ(irq_vector_to_isa(PIC1_OFFSET + 7), 7,  "0x27 -> IRQ7");
+    TEST_ASSERT_EQ(irq_vector_to_isa(PIC2_OFFSET),     8,  "0x70 -> IRQ8");
+    TEST_ASSERT_EQ(irq_vector_to_isa(PIC2_OFFSET + 7), 15, "0x77 -> IRQ15");
+    TEST_ASSERT_EQ(irq_vector_to_isa(0x50), 0xFF, "0x50 -> non-ISA");
+    TEST_ASSERT_EQ(irq_vector_to_isa(0x2E), 0xFF,
+                   "0x2E (NT syscall) is NOT an ISA vector");
+}
+
+/* ---- Dynamic allocator reservation (S4/S5) ------------------------------- */
+
+static void test_alloc_never_returns_isa_window(void)
+{
+    /* Exhaust the dynamic allocator so the reserved 0x70-0x77 window,
+     * the IRQ_DYNAMIC_BASE..IRQ_DYNAMIC_END bounds, AND the depleted
+     * terminal (returns 0) are all asserted; free everything after and
+     * confirm the allocator recovers. Pure table walk, no routing. */
+    static uint8_t got[256];
+    uint32_t i, n = 0;
+    uint8_t probe;
+    for (i = 0; i < 256; i++) {
+        uint8_t v = irq_alloc_vector();
+        if (!v)
+            break;
+        got[n++] = v;
+        TEST_ASSERT(v < PIC2_OFFSET || v > PIC2_OFFSET + 7,
+                    "irq_alloc_vector() avoids the 0x70-0x77 window");
+        TEST_ASSERT(v >= IRQ_DYNAMIC_BASE && v <= IRQ_DYNAMIC_END,
+                    "allocated vector inside dynamic range");
+        TEST_ASSERT(v != VECTOR_LINUX_SYSCALL,
+                    "allocator never returns INT 0x80 (Linux syscall)");
+        TEST_ASSERT(v != VECTOR_YIELD,
+                    "allocator never returns INT 0x81 (yield)");
+    }
+    TEST_ASSERT(n > 0, "dynamic allocator yields vectors");
+    TEST_ASSERT_EQ(irq_alloc_vector(), 0, "depleted allocator returns 0");
+    for (i = 0; i < n; i++)
+        irq_free_vector(got[i]);
+    probe = irq_alloc_vector();
+    TEST_ASSERT(probe != 0, "allocator recovers after frees");
+    irq_free_vector(probe);
+}
+
+/* ---- GSI request validation (S5) ----------------------------------------- */
+
+static void test_request_gsi_invalid(void)
+{
+    /* NULL handlers are rejected BEFORE any allocation or routing, so
+     * these calls are pure validation paths on every platform (no live
+     * GSI is ever programmed). */
+    TEST_ASSERT_EQ(irq_request_gsi(2, (irq_handler_t)0, (void *)0,
+                                   "test-null"),
+                   0, "irq_request_gsi(valid gsi, NULL handler) fails");
+    TEST_ASSERT_EQ(irq_request_gsi(300, (irq_handler_t)0, (void *)0,
+                                   "test-range"),
+                   0, "irq_request_gsi(300) out of range fails");
+    TEST_ASSERT_EQ(irq_gsi_count(99), 0, "unregistered GSI count is 0");
+}
+
+static void test_request_gsi_ex_validation(void)
+{
+    TEST_ASSERT_EQ(irq_request_gsi_ex(300, (irq_shared_handler_t)0,
+                                      (void *)0, "t", 0, 1),
+                   0, "irq_request_gsi_ex(300) out of range fails");
+    TEST_ASSERT_EQ(irq_request_gsi_ex(5, (irq_shared_handler_t)0,
+                                      (void *)0, "t", 0, 1),
+                   0, "irq_request_gsi_ex NULL handler fails");
+}
+
+/* Dummy handlers for boundary-only calls: every invocation below fails
+ * the GSI range / routing lookup BEFORE registration, so these are never
+ * actually called -- they exist to keep the range guard isolated from
+ * the NULL-handler guard (a regression dropping only the range check
+ * must not stay green). */
+static void test_dummy_irq(uint8_t vector, void *ctx)
+{
+    (void)vector; (void)ctx;
+}
+
+static int test_dummy_shared(uint8_t vector, void *ctx)
+{
+    (void)vector; (void)ctx;
+    return IRQ_NONE;
+}
+
+static void test_reserve_vector_collisions(void)
+{
+    /* Refusal paths only -- no table mutation. Static owners (set in
+     * irq_init) must reject a second reservation, e.g. a firmware FADT
+     * SCI value that collides with the syscall/yield gates or the ISA
+     * window. Out-of-dynamic-range vectors are no-op successes. */
+    TEST_ASSERT_EQ(irq_reserve_vector(VECTOR_LINUX_SYSCALL, "test"), -1,
+                   "reserve refuses INT 0x80 (already reserved)");
+    TEST_ASSERT_EQ(irq_reserve_vector(VECTOR_YIELD, "test"), -1,
+                   "reserve refuses INT 0x81 (already reserved)");
+    TEST_ASSERT_EQ(irq_reserve_vector(PIC2_OFFSET, "test"), -1,
+                   "reserve refuses ISA window vector 0x70");
+    TEST_ASSERT_EQ(irq_reserve_vector(VECTOR_NT_SYSCALL, "test"), 0,
+                   "reserve is a no-op below the dynamic range (0x2E)");
+}
+
+static void test_gsi_range_guards(void)
+{
+    TEST_ASSERT_EQ(irq_request_gsi(256, test_dummy_irq, (void *)0,
+                                   "range-only"),
+                   0, "irq_request_gsi(256, real handler) fails on range");
+    TEST_ASSERT_EQ(irq_request_gsi_ex(256, test_dummy_shared, (void *)0,
+                                      "range-only", 0, 1),
+                   0, "irq_request_gsi_ex(256, real handler) fails on range");
+    TEST_ASSERT_EQ(irq_release_gsi_shared(256, test_dummy_shared,
+                                          (void *)0),
+                   -1, "irq_release_gsi_shared(256) fails on range");
+    TEST_ASSERT_EQ(irq_release_gsi_shared(99, test_dummy_shared,
+                                          (void *)0),
+                   -1, "irq_release_gsi_shared(unrouted GSI) fails");
+    TEST_ASSERT_EQ(ioapic_set_destination(0xFFFFFFFFu, 0), -1,
+                   "ioapic_set_destination(out-of-range GSI) fails");
+}
+
+static void test_set_affinity_validation(void)
+{
+    TEST_ASSERT_EQ(irq_set_affinity(99, 1), -1,
+                   "affinity on unrouted GSI fails");
+    TEST_ASSERT_EQ(irq_set_affinity(2, 0), -1,
+                   "affinity with empty cpu mask fails");
+    TEST_ASSERT_EQ(irq_set_affinity(300, 1), -1,
+                   "affinity on out-of-range GSI fails");
+}
+
+static void test_gsi_reverse_map(void)
+{
+    /* Vectors that were never GSI-requested have no reverse mapping */
+    TEST_ASSERT_EQ(irq_gsi_for_vector(0xEE), 0xFFFFFFFFu,
+                   "unrequested vector has no GSI reverse map");
+    TEST_ASSERT_EQ(irq_vector_quarantined(0xEE), 0,
+                   "unrequested vector is not quarantined");
+}
+
+/* ---- Unified timer subsystem (S6/S7) ------------------------------------- */
+
+static void test_system_timer_selected(void)
+{
+    TEST_ASSERT(g_system_timer != (timer_driver_t *)0,
+                "g_system_timer selected");
+    TEST_ASSERT(g_system_timer->name != (const char *)0,
+                "timer driver has a name");
+}
+
+/* A sleep with interrupts off returns and waits its time, measured on the
+ * TSC at the loader's calibrated rate (the counter the polled wait falls back
+ * to): the tick-driven backends would wait on hlt for a tick that cannot
+ * arrive. Interrupts stay off across it. */
+static inline uint64_t test_rdtsc(void)
+{
+    uint32_t lo, hi;
+
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+/* The interrupts-off sleep is measured on the counter it reads. Two counters
+ * are not compared: the loader's TSC rate is calibrated against UEFI Stall and
+ * can read a correct HPET wait about 1% short. */
+struct sleep_mark {
+    int      kind;
+    uint64_t v;
+};
+
+static uint32_t test_pm_mask(void)
+{
+    return acpi_pmtimer_is_32bit() ? 0xFFFFFFFFu : 0x00FFFFFFu;
+}
+
+static struct sleep_mark test_sleep_mark(void)
+{
+    struct sleep_mark m;
+
+    m.kind = sleep_poll_counter_now();
+    switch (m.kind) {
+    case SLEEP_POLL_MONO_TSC:
+    case SLEEP_POLL_MONO_HPET: m.v = mono_ns(); break;
+    case SLEEP_POLL_PM:        m.v = acpi_pmtimer_read_value() & test_pm_mask(); break;
+    case SLEEP_POLL_TSC:       m.v = test_rdtsc(); break;
+    default:                   m.v = 0; break;
+    }
+    return m;
+}
+
+/* Nanoseconds from a to b on a's counter, or 0 when it has none. A PM span
+ * must be shorter than one wrap (4.69 s). */
+static uint64_t test_sleep_span_ns(struct sleep_mark a)
+{
+    struct sleep_mark b = test_sleep_mark();
+    uint64_t hz = boot_timing_tsc_freq();
+
+    if (b.kind != a.kind)
+        return 0;
+    switch (a.kind) {
+    case SLEEP_POLL_MONO_TSC:
+    case SLEEP_POLL_MONO_HPET: return b.v - a.v;
+    case SLEEP_POLL_PM:        return mono_pmtmr_delta_ns((uint32_t)a.v, (uint32_t)b.v, test_pm_mask());
+    case SLEEP_POLL_TSC:       return (b.v - a.v) / hz * 1000000000ULL + ((b.v - a.v) % hz) * 1000000000ULL / hz;
+    default:                   return 0;
+    }
+}
+
+static void test_sleep_ms_with_irqs_off(void)
+{
+    uint64_t flags = local_irq_save();
+    struct sleep_mark a = test_sleep_mark();
+    uint64_t span;
+    int still_off;
+
+    sleep_ms(2);
+    span = test_sleep_span_ns(a);
+    still_off = !irqs_enabled();
+    local_irq_restore(flags);
+    TEST_ASSERT(still_off, "an interrupts-off sleep_ms leaves interrupts off");
+    if (a.kind == SLEEP_POLL_SPIN) {
+        TEST_SKIP("no counter: the sleep returned, its length is not measurable");
+        return;
+    }
+    TEST_ASSERT(span >= 2000000ULL, "an interrupts-off sleep_ms(2) waits at least 2 ms on its own counter");
+    TEST_ASSERT(span < 200000000ULL, "and returns");
+}
+
+/* Started behind its floor, the clock stands still until it catches up, and a
+ * wait on it ends when its reads run out. */
+static void test_mono_clock_starts_running(void)
+{
+    TEST_ASSERT_EQ(mono_clock_test_start_gap(), 0ull, "the clock goes on from the time already elapsed");
+}
+
+static uint64_t test_stopped_counter(void)
+{
+    return 12345u;
+}
+
+/* A counter that stops unnoticed does not hold an interrupts-off sleep. */
+static void test_sleep_poll_span_is_bounded(void)
+{
+    TEST_ASSERT_EQ((uint64_t)(int64_t)sleep_poll_span(test_stopped_counter, 1000u, 5000u),
+                   (uint64_t)(int64_t)-1, "a stopped counter ends the wait after its reads");
+    TEST_ASSERT_EQ((uint64_t)(int64_t)sleep_poll_span(test_stopped_counter, 0u, 0u), 0ull, "nothing to wait for");
+}
+
+/* A PIT sleep waits at least what it was asked: at 100 Hz a 1 ms sleep is one
+ * tick, never zero (zero made a loop of sleep_ms(1) calls a tight spin). */
+static void test_pit_sleep_rounds_up(void)
+{
+    TEST_ASSERT_EQ(pit_sleep_ticks(1, 100), 1u, "1 ms at 100 Hz waits one tick");
+    TEST_ASSERT_EQ(pit_sleep_ticks(9, 100), 1u, "9 ms at 100 Hz waits one tick");
+    TEST_ASSERT_EQ(pit_sleep_ticks(11, 100), 2u, "11 ms at 100 Hz waits two ticks");
+    TEST_ASSERT_EQ(pit_sleep_ticks(500, 100), 50u, "a whole number of ticks is exact");
+    TEST_ASSERT_EQ(pit_sleep_ticks(0, 100), 1u, "and never fewer than one");
+    TEST_ASSERT_EQ(pit_sleep_ticks(1, 1000), 1u, "1 ms at 1 kHz waits one tick");
+}
+
+/* The counter order: a hardware monotonic source the timer interrupt does not
+ * extend, then the PM timer read directly (before an unqualified loader TSC
+ * rate, which frequency changes can move), then the loader rate. */
+static void test_sleep_poll_counter_order(void)
+{
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_TSC, 1, 1000), SLEEP_POLL_MONO_TSC,
+                   "invariant TSC: the monotonic clock");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_HPET, 1, 1000), SLEEP_POLL_MONO_HPET, "HPET: the monotonic clock");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_PMTMR, 1, 1000), SLEEP_POLL_PM,
+                   "monotonic PM timer (extended by the tick): the PM timer read directly, not the loader TSC");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_LAPIC, 1, 1000), SLEEP_POLL_PM, "tick-driven clock: the PM timer");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_NONE, 1, 1000), SLEEP_POLL_PM,
+                   "before the monotonic clock: the PM timer");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_NONE, 0, 1000), SLEEP_POLL_TSC, "no PM timer: the loader TSC rate");
+    TEST_ASSERT_EQ(sleep_poll_counter(MONO_SRC_LAPIC, 0, 0), SLEEP_POLL_SPIN, "nothing: an uncalibrated spin");
+}
+
+/* A counter that moves 1 us a read until it has been read `s_stall_live` times. */
+static uint32_t s_stall_live, s_stall_reads, s_stall_calls;
+static int s_stall_revoked;                /* it is given up then, not just still */
+static uint64_t stall_fake_step(timer_step_t *s)
+{
+    s_stall_calls++;
+    if (!s->primed) {
+        s->primed = 1;
+        return 0;
+    }
+    if (s_stall_reads >= s_stall_live) {
+        s->revoked = s_stall_revoked;
+        return 0;
+    }
+    s_stall_reads++;
+    return 1000u;
+}
+
+/* A measured wait lasts its time, and one whose counter stops ends and says
+ * so, whether it stopped before the wait or part of the way through it. */
+static void test_timer_stall_is_measured_or_fails(void)
+{
+    uint64_t start = mono_ns();
+    int rc = timer_stall_us(200u);
+    uint64_t took = mono_ns() - start;
+
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_us(0u), 0ull, "no time at all needs no counter");
+    if (mono_clock_source_id() != MONO_SRC_TSC && mono_clock_source_id() != MONO_SRC_HPET &&
+        (acpi_get_pmtimer_port() == 0 || mono_clock_source_stopped(MONO_SRC_PMTMR))) {
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc, (uint64_t)(int64_t)-1, "with no hardware counter a wait is not proven");
+    } else {
+        TEST_ASSERT_EQ((uint64_t)(int64_t)rc, 0ull, "a wait on a hardware counter is measured");
+        TEST_ASSERT(took >= 200000u, "and lasts at least its time");
+    }
+    s_stall_reads = 0;
+    s_stall_live = 100u;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_on(stall_fake_step, 50u, 500u), 0ull,
+                   "a running counter ends the wait");
+    TEST_ASSERT_EQ(s_stall_reads, 51u, "after its 50 us and the one its reads may be late by");
+    s_stall_reads = 0;
+    s_stall_live = 10u;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_on(stall_fake_step, 50u, 500u), (uint64_t)(int64_t)-1,
+                   "one that stops part way fails it");
+    s_stall_calls = 0;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_on(stall_fake_step, 50u, 500u), (uint64_t)(int64_t)-1,
+                   "as does one that never moves");
+    TEST_ASSERT_EQ(s_stall_calls, 502u, "within the reads its counter is allowed");
+    s_stall_calls = 0;
+    s_stall_revoked = 1;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_on(stall_fake_step, 50u, 500u), (uint64_t)(int64_t)-1,
+                   "and one the kernel gave up during the wait");
+    s_stall_revoked = 0;
+    TEST_ASSERT_EQ(s_stall_calls, 2u, "fails it at once");
+}
+
+static uint32_t s_stall_source, s_stall_waits;
+static uint32_t stall_fake_source(void)
+{
+    return s_stall_source;
+}
+
+/* On TSC the counter dies after 10 us and the clock moves to the HPET, which runs. */
+static int stall_fake_by(uint32_t src, uint32_t us)
+{
+    s_stall_waits++;
+    s_stall_reads = 0;
+    s_stall_live = src == MONO_SRC_TSC ? 10u : 1000u;
+    if (src == MONO_SRC_TSC)
+        s_stall_source = MONO_SRC_HPET;
+    return timer_stall_on(stall_fake_step, us, 500u);
+}
+
+static int stall_fake_by_dead(uint32_t src, uint32_t us)
+{
+    (void)src;
+    (void)us;
+    s_stall_waits++;
+    return -1;
+}
+
+/* What a counter measured before it was replaced does not count: the next one
+ * measures the whole wait. */
+static void test_timer_stall_starts_again_on_the_next_counter(void)
+{
+    s_stall_waits = 0;
+    s_stall_source = MONO_SRC_TSC;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_across(stall_fake_source, stall_fake_by, 50u), 0ull,
+                   "a wait whose counter is replaced is measured on the new one");
+    TEST_ASSERT_EQ(s_stall_waits, 2u, "in a second wait");
+    TEST_ASSERT_EQ(s_stall_reads, 51u, "of its full time");
+    s_stall_waits = 0;
+    TEST_ASSERT_EQ((uint64_t)(int64_t)timer_stall_across(stall_fake_source, stall_fake_by_dead, 50u),
+                   (uint64_t)(int64_t)-1, "one that fails with no replacement");
+    TEST_ASSERT_EQ(s_stall_waits, 1u, "is not tried again");
+}
+
+/* Two CPUs' TSCs need not agree: only a step between two reads on one CPU is
+ * time that passed. */
+static void test_timer_stall_ignores_another_cpus_tsc(void)
+{
+    timer_step_t s = { 0, 0, 0, 0 };
+    const uint64_t hz = 2000000000ull;
+
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, 1000000ull, hz), 0ull, "the first read proves nothing");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, 1002000ull, hz), 1000ull, "2000 cycles at 2 GHz are 1 us");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 1u, 9000000000ull, hz), 0ull, "a leading CPU's counter adds nothing");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 1u, 9000000200ull, hz), 100ull, "its next step does");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, 1004000ull, hz), 0ull, "nor does coming back");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, 1003000ull, hz), 0ull, "nor a counter that went back");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, 1003000ull + 3ull * hz, hz), 3000000000ull, "seconds do not overflow");
+    TEST_ASSERT_EQ(timer_tsc_step(&s, 0u, ~0ull, 0ull), 0ull, "a rate no longer believed proves nothing");
+    TEST_ASSERT(s.revoked, "and says the counter was given up");
+}
+
+static void test_uptime_ns_monotonic(void)
+{
+    uint64_t a = uptime_ns();
+    uint64_t b = uptime_ns();
+    TEST_ASSERT(a > 0, "uptime_ns() > 0 after boot");
+    TEST_ASSERT(b >= a, "uptime_ns() monotonic non-decreasing");
+}
+
+/* A counter that stands at s_fake_raw. Its first read finds the epoch moved to s_fake_moves_to, 0 for not. */
+static uint64_t s_fake_epoch, s_fake_moves_to;
+static uint32_t s_fake_raw;
+static uint32_t fake_hpet_raw(void)
+{
+    if (s_fake_moves_to)
+        s_fake_epoch = s_fake_moves_to;
+    s_fake_moves_to = 0;
+    return s_fake_raw;
+}
+
+/* A 32-bit HPET wraps in minutes: its count goes on, from wherever firmware had it. */
+static void test_hpet_narrow_counter_goes_on(void)
+{
+    uint64_t c = hpet_extend(0xFFFFFF00ull, 0xFFFFFFF0u);
+
+    TEST_ASSERT_EQ(c, 0xFFFFFFF0ull, "a count goes on");
+    c = hpet_extend(c, 0x10u);
+    TEST_ASSERT_EQ(c, 0x100000010ull, "and past a wrap");
+    TEST_ASSERT_EQ(hpet_extend(c, 0x10u), c, "and stays while the counter does");
+    TEST_ASSERT_EQ(hpet_extend(c, 0x0Fu), 0x20000000Full, "to the next one");
+
+    s_fake_epoch = 0x100ull;
+    s_fake_raw = 0x010000FFu;
+    TEST_ASSERT_EQ(hpet_count_from(&s_fake_epoch, fake_hpet_raw, 0), 0x010000FFull, "a reader has the count");
+    TEST_ASSERT_EQ(s_fake_epoch, 0x100ull, "and leaves a fresh epoch alone");
+    s_fake_raw = 0x000000FFu;                   /* the longest gap a reader may leave: 255/256 of a wrap on */
+    TEST_ASSERT_EQ(hpet_extend(s_fake_epoch, s_fake_raw), 0x1000000FFull, "a wrap is counted after a long gap");
+    s_fake_raw = 0x01000100u;
+    (void)hpet_count_from(&s_fake_epoch, fake_hpet_raw, 0);
+    TEST_ASSERT_EQ(s_fake_epoch, 0x01000100ull, "but renews one 1/256 of a wrap old");
+    s_fake_raw = 0x01000101u;
+    (void)hpet_count_from(&s_fake_epoch, fake_hpet_raw, 1);
+    TEST_ASSERT_EQ(s_fake_epoch, 0x01000101ull, "as the tick always does");
+
+    /* Held up between the epoch and the counter while the ticks took the count past a wrap. */
+    s_fake_epoch = 0ull;
+    s_fake_raw = 0x32u;
+    s_fake_moves_to = 0x100000010ull;
+    TEST_ASSERT_EQ(hpet_count_from(&s_fake_epoch, fake_hpet_raw, 0), 0x100000032ull,
+                   "a late reader is not a wrap behind");
+    s_fake_epoch = 0ull;
+    s_fake_moves_to = 0x100000010ull;
+    TEST_ASSERT_EQ(hpet_count_from(&s_fake_epoch, fake_hpet_raw, 1), 0x100000032ull, "nor a late writer");
+}
+
+static void test_hpet_consistency(void)
+{
+    /* hpet_ns() returns 0 when the HPET is absent/disabled */
+    if (!hpet_available())
+        TEST_ASSERT_EQ(hpet_ns(), 0, "hpet_ns() is 0 when HPET absent");
+    else
+        TEST_ASSERT(hpet_frequency_hz() > 0,
+                    "HPET present implies nonzero frequency");
+}
+
+static void test_uts_clocksource_contract(void)
+{
+    /* Single clocksource contract: both backends delegate read_ns to the
+     * cheap coarse reader mono_ns_coarse (avoids the precise PMTMR port-read on
+     * the scheduler/uptime hot path; pointer equality is pure + portable) */
+    TEST_ASSERT(pit_driver.read_ns == mono_ns_coarse,
+                "pit_driver.read_ns delegates to mono_ns_coarse");
+    TEST_ASSERT(lapic_driver.read_ns == mono_ns_coarse,
+                "lapic_driver.read_ns delegates to mono_ns_coarse");
+    /* When a mono source is live, uptime_ns() must be coherent with
+     * mono_ns() (same clock, sampled close together) */
+    if (mono_clock_source_id() != MONO_SRC_NONE) {
+        uint64_t a = mono_ns();
+        uint64_t b = uptime_ns();
+        TEST_ASSERT(b >= a, "uptime_ns >= earlier mono_ns sample");
+        TEST_ASSERT(b - a < 50000000ULL,
+                    "uptime_ns within 50ms of mono_ns sample");
+    }
+}
+
+static void test_uts_oneshot_surface(void)
+{
+    /* PIT has no one-shot; LAPIC provides the hook (vtable shape only --
+     * arming the live timer from a test would perturb the system tick) */
+    TEST_ASSERT(pit_driver.arm_oneshot == (int (*)(uint64_t))0,
+                "PIT backend has no one-shot hook");
+    TEST_ASSERT(lapic_driver.arm_oneshot != (int (*)(uint64_t))0,
+                "LAPIC backend provides arm_oneshot");
+    if (g_system_timer == &pit_driver)
+        TEST_ASSERT_EQ(timer_arm_oneshot(0), -1,
+                       "one-shot refused on the PIT backend");
+}
+
+static void test_oneshot_conversion_helpers(void)
+{
+    /* ns -> TSC: split multiply-divide must be exact and overflow-free */
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_tsc(0, 4000000000ULL), 0,
+                   "0 ns -> 0 TSC ticks");
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_tsc(1000000000ULL, 4000000000ULL),
+                   4000000000ULL, "1 s at 4 GHz = 4e9 TSC ticks");
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_tsc(3600000000000ULL, 4000000000ULL),
+                   14400000000000ULL, "1 hour at 4 GHz (would overflow u64 mul)");
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_tsc(1, 1000000000ULL), 1,
+                   "1 ns at 1 GHz = 1 tick");
+    /* ns -> LAPIC initial-count ticks */
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_ticks(0, 100000), 0,
+                   "0 ns -> 0 LAPIC ticks");
+    TEST_ASSERT_EQ(lapic_oneshot_ns_to_ticks(1000000000ULL, 100000),
+                   100000000ULL, "1 s at 100000 ticks/ms = 1e8 ticks");
+    TEST_ASSERT(lapic_oneshot_ns_to_ticks(60000000000ULL, 100000)
+                    > 0xFFFFFFFFULL,
+                "60 s at 100000 ticks/ms exceeds the 32-bit ICR range");
+    TEST_ASSERT(lapic_oneshot_ns_to_ticks(42000000000ULL, 100000)
+                    <= 0xFFFFFFFFULL,
+                "42 s at 100000 ticks/ms still fits the 32-bit ICR range");
+}
+
+static void test_mono_lapic_scaling(void)
+{
+    TEST_ASSERT_EQ(mono_lapic_ticks_to_ns(100, 100), 1000000000ULL,
+                   "100 ticks at 100 Hz = 1 s");
+    TEST_ASSERT_EQ(mono_lapic_ticks_to_ns(1000, 1000), 1000000000ULL,
+                   "1000 ticks at 1000 Hz = 1 s (resolution change)");
+    TEST_ASSERT_EQ(mono_lapic_ticks_to_ns(123, 0), 0,
+                   "freq 0 (no tick source) -> 0");
+}
+
+static int  s_fake_oneshot_rc;
+static uint64_t s_fake_oneshot_deadline;
+static int fake_arm_oneshot(uint64_t deadline_mono_ns)
+{
+    s_fake_oneshot_deadline = deadline_mono_ns;
+    return s_fake_oneshot_rc;
+}
+
+static void test_oneshot_delegation(void)
+{
+    timer_driver_t fake = { .name = "fake", .arm_oneshot = fake_arm_oneshot };
+    timer_driver_t no_hook = { .name = "nohook" };
+
+    TEST_ASSERT_EQ(timer_arm_oneshot_on((timer_driver_t *)0, 5), -1,
+                   "NULL driver refused");
+    TEST_ASSERT_EQ(timer_arm_oneshot_on(&no_hook, 5), -1,
+                   "driver without one-shot hook refused");
+    s_fake_oneshot_rc = 0;
+    TEST_ASSERT_EQ(timer_arm_oneshot_on(&fake, 0x123456789ABCDEFULL), 0,
+                   "backend return value preserved (success)");
+    TEST_ASSERT_EQ(s_fake_oneshot_deadline, 0x123456789ABCDEFULL,
+                   "absolute deadline forwarded unmodified");
+    s_fake_oneshot_rc = -1;
+    TEST_ASSERT_EQ(timer_arm_oneshot_on(&fake, 7), -1,
+                   "backend return value preserved (failure)");
+}
+
+static void test_lapic_calibration_state(void)
+{
+    /* When the LAPIC timer drives the system, calibration must have
+     * been measured (the hardcoded estimate may never drive the tick) */
+    if (g_system_timer && g_system_timer->name &&
+        g_system_timer->name[0] == 'L') {
+        TEST_ASSERT_EQ(lapic_timer_calibrated(), 1,
+                       "LAPIC tick source implies measured calibration");
+        TEST_ASSERT(lapic_timer_ticks_per_ms() > 0,
+                    "LAPIC ticks/ms nonzero when selected");
+    } else {
+        TEST_SKIP("PIT tick source -- LAPIC calibration not asserted");
+    }
+}
+
+static volatile uint32_t s_slow_in, s_slow_out;
+static volatile uint32_t s_slow_go;
+static volatile int s_slow_rc;
+
+static void slow_handler(uint8_t vector, void *ctx)
+{
+    uint32_t i;
+
+    s_slow_in = 1;
+    for (i = 0; i < 2000000 && !s_slow_go; i++)     /* at most two seconds */
+        __asm__ volatile("inb $0x80, %%al" ::: "al", "memory");
+    for (i = 0; i < 20000; i++)     /* about 20 ms: it is being unregistered */
+        __asm__ volatile("inb $0x80, %%al" ::: "al", "memory");
+    s_slow_rc = irq_register(vector, slow_handler, ctx, "slow");
+    *(volatile uint32_t *)ctx = 1;
+}
+
+/* A driver frees what its handler uses once the handler is unregistered. */
+static void test_unregister_waits_for_the_handler(void)
+{
+    uint32_t me = smp_cpu_id(), t, target = MAX_CPUS, wait;
+    uint8_t vec;
+
+    for (t = 0; t < MAX_CPUS; t++)
+        if (t != me && smp_cpu_is_online(t)) { target = t; break; }
+    vec = target < MAX_CPUS ? irq_alloc_vector() : 0;
+    if (!vec) {
+        TEST_SKIP("needs another CPU and a vector");
+        return;
+    }
+    s_slow_in = s_slow_out = s_slow_go = 0;
+    s_slow_rc = IRQ_OK;
+    TEST_ASSERT_EQ(irq_register(vec, slow_handler, (void *)&s_slow_out, "slow"), IRQ_OK, "a handler for a free vector");
+    lapic_send_ipi((uint8_t)smp_get_cpu(target)->lapic_id, vec);
+    for (wait = 0; wait < 1000000 && !s_slow_in; wait++)
+        __asm__ volatile("inb $0x80, %%al" ::: "al", "memory");
+    TEST_ASSERT_EQ(s_slow_in, 1u, "runs on the other CPU");
+    s_slow_go = 1;
+    irq_unregister(vec);
+    TEST_ASSERT(s_slow_rc != IRQ_OK, "nobody can have its vector meanwhile");
+    TEST_ASSERT_EQ(s_slow_out, 1u, "and is over once it is unregistered");
+
+    /* The next owner, if any, has the vector and its interrupts. */
+    t = irq_alloc_vector();
+    TEST_ASSERT_EQ(t, vec, "which gives the vector back");
+    s_slow_in = s_slow_out = s_slow_go = 0;
+    TEST_ASSERT_EQ(irq_register((uint8_t)t, slow_handler, (void *)&s_slow_out, "slow"), IRQ_OK, "to a new owner");
+    lapic_send_ipi((uint8_t)smp_get_cpu(target)->lapic_id, (uint8_t)t);
+    for (wait = 0; wait < 1000000 && !s_slow_in; wait++)
+        __asm__ volatile("inb $0x80, %%al" ::: "al", "memory");
+    TEST_ASSERT_EQ(s_slow_in, 1u, "who is called");
+    s_slow_go = 1;
+    irq_free_vector((uint8_t)t);
+    TEST_ASSERT_EQ(s_slow_out, 1u, "and done when it is freed");
+}
+
+void test_register_irq_timer(void)
+{
+    test_suite_register_cat("irq_timer: MADT info populated",
+        test_madt_info_populated, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: MADT info matches legacy accessors",
+        test_madt_info_matches_legacy, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: PCAT_COMPAT boolean",
+        test_pcat_compat_is_boolean, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: ISA irq->vector mapping",
+        test_isa_irq_to_vector_mapping, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: vector->ISA irq mapping",
+        test_vector_to_isa_mapping, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: allocator avoids ISA window",
+        test_alloc_never_returns_isa_window, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: unregister waits for the handler",
+        test_unregister_waits_for_the_handler, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: invalid GSI requests fail",
+        test_request_gsi_invalid, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: gsi_ex validation",
+        test_request_gsi_ex_validation, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: GSI range guards",
+        test_gsi_range_guards, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: reserve vector collisions",
+        test_reserve_vector_collisions, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: affinity validation",
+        test_set_affinity_validation, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: GSI reverse map",
+        test_gsi_reverse_map, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: system timer selected",
+        test_system_timer_selected, TEST_CAT_BOOT);
+    test_suite_register_cat("HPET: a 32-bit counter goes on", test_hpet_narrow_counter_goes_on, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: the clock starts running", test_mono_clock_starts_running, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: sleep_ms with interrupts off returns",
+        test_sleep_ms_with_irqs_off, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: an interrupts-off sleep ends when its counter stops",
+        test_sleep_poll_span_is_bounded, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: an interrupts-off sleep reads the PM timer before the loader TSC",
+        test_sleep_poll_counter_order, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: a device stall is measured or fails",
+        test_timer_stall_is_measured_or_fails, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: a measured wait starts again on the next counter",
+        test_timer_stall_starts_again_on_the_next_counter, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: a device stall counts one CPU's TSC at a time",
+        test_timer_stall_ignores_another_cpus_tsc, TEST_CAT_BOOT);
+    test_suite_register_cat("Timer: a PIT sleep waits at least one tick",
+        test_pit_sleep_rounds_up, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: uptime_ns monotonic",
+        test_uptime_ns_monotonic, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: HPET consistency",
+        test_hpet_consistency, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: UTS clocksource contract",
+        test_uts_clocksource_contract, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: UTS one-shot surface",
+        test_uts_oneshot_surface, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: one-shot conversion helpers",
+        test_oneshot_conversion_helpers, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: mono LAPIC tick scaling",
+        test_mono_lapic_scaling, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: one-shot delegation",
+        test_oneshot_delegation, TEST_CAT_BOOT);
+    test_suite_register_cat("irq_timer: LAPIC calibration state",
+        test_lapic_calibration_state, TEST_CAT_BOOT);
+}
